@@ -107,6 +107,10 @@ impl Manager {
             self.index.remove(&old.chunk);
             available += 1;
         }
+
+        // Prioritize transfers by chunk size to minimize uneven LoD and outright missing chunks.
+        transfer.sort_unstable_by_key(|t| t.depth);
+
         transfer.truncate(available);
         self.frame += 1;
     }
