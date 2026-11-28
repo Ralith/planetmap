@@ -1140,9 +1140,7 @@ impl Quad {
         for (v, offset) in result.iter_mut().zip(offsets) {
             let sample = self.position + UVec2::from(offset);
             let displacement = chunk_samples[(sample.y * chunk_resolution + sample.x) as usize];
-            // We deliberately don't normalize `v` in `v * radius` because we're displacing a
-            // subdivided patch, not the surface of the sphere directly.
-            *v = *v * radius + v.normalize() * f64::from(displacement);
+            *v = v.normalize() * (radius + f64::from(displacement));
         }
         DisplacedQuad { corners: result }
     }
@@ -1250,6 +1248,16 @@ mod tests {
                     assert_eq!(coord.abs(), expected);
                 }
                 assert_relative_eq!(vert.length(), 1.0);
+            }
+        }
+
+        // Interior vertices of a subdivided chunk should also lie on the sphere.
+        let subdivided = Planet::new(Arc::new(FlatTerrain::new(1, 5)), 32, 6371e3);
+        let samples = subdivided.sample(&coords);
+        let patch = Patch::new(&coords, subdivided.terrain.face_resolution());
+        for (_, tri) in patch.triangles(subdivided.radius, subdivided.chunk_resolution, &samples) {
+            for vert in [tri.a, tri.b, tri.c] {
+                assert_relative_eq!(vert.length(), subdivided.radius, epsilon = 1e-6);
             }
         }
     }
