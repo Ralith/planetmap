@@ -82,7 +82,7 @@ impl Manager {
     /// Compute slots to render for a given set of viewpoints, and to load for improved detail in
     /// future passes.
     ///
-    /// Viewpoints should be positioned with regard to the sphere's origin, and scaled such
+    /// Viewpoints should be positioned with regard to the sphere's origin, and scaled such that
     /// viewpoints on the surface are 1.0 units from the sphere's origin.
     ///
     /// Writes unavailable chunks needed for target quality to `transfer`.
