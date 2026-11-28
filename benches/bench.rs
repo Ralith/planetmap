@@ -33,6 +33,7 @@ fn cache(c: &mut Criterion) {
     c.bench_function("best-case update", move |b| {
         let mut transfers = Vec::with_capacity(2048);
         b.iter(|| mgr.update(&[na::Point3::from(na::Vector3::z())], &mut transfers));
+        transfers.clear();
     });
 
     let mut mgr = CacheManager::new(2048, Default::default());
@@ -51,6 +52,7 @@ fn cache(c: &mut Criterion) {
             resolve_transfers(&mut mgr, &mut transfers);
             which = !which;
         });
+        transfers.clear();
     });
 }
 
