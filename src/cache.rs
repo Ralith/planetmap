@@ -10,7 +10,9 @@ struct Slot {
     chunk: Chunk,
     /// Whether the slot is ready for reading
     ready: bool,
-    /// Sequence number of the most recent frame this slot was rendered in
+    /// Whether this chunk or its descendants are rendered in `in_frame`
+    renderable: bool,
+    /// Sequence number of the most recent frame this slot was visited in, or 0 if never visited
     in_frame: u64,
 }
 
@@ -62,7 +64,7 @@ pub struct Manager {
     chunks: Slab<Slot>,
     index: HashMap<Chunk, u32>,
     config: Config,
-    /// Frame counter used to update `Slot.in_frame`
+    /// Frame counter used to update `Slot.in_frame` (1-indexed so 0 represents "never visited")
     frame: u64,
     render: Vec<(Chunk, Neighborhood, u32)>,
 }
@@ -74,7 +76,7 @@ impl Manager {
             chunks: Slab::with_capacity(slots),
             index: HashMap::with_capacity(slots),
             config,
-            frame: 0,
+            frame: 1,
             render: Vec::with_capacity(slots),
         }
     }
@@ -132,6 +134,7 @@ impl Manager {
         let slot = self.chunks.insert(Slot {
             chunk,
             ready: false,
+            renderable: false,
             in_frame: 0,
         }) as u32;
         let old = self.index.insert(chunk, slot);
@@ -180,7 +183,7 @@ impl Manager {
                         Some(&x) => x,
                     };
                     let state = &self.chunks[slot as usize];
-                    if state.ready && state.in_frame == self.frame {
+                    if state.in_frame == self.frame && state.renderable {
                         neighborhood[edge] =
                             (chunk.depth - x.depth).min(self.config.max_neighbor_delta);
                         break;
@@ -200,7 +203,9 @@ impl Manager {
         // If this chunk is already associated with a cache slot, preserve that slot; otherwise,
         // tell the caller we want it.
         if let Some(idx) = chunk.slot {
-            self.chunks[idx as usize].in_frame = self.frame;
+            let slot = &mut self.chunks[idx as usize];
+            slot.in_frame = self.frame;
+            slot.renderable = chunk.renderable;
         } else {
             transfers.push(chunk.chunk);
         }
@@ -487,5 +492,118 @@ mod test {
             &chunk,
             &na::Point3::from(chunk.direction(&[0.5; 2].into()).into_inner())
         ));
+    }
+
+    fn assert_neighborhood_invariant(mgr: &Manager, all_roots_loaded: bool) {
+        use std::collections::HashMap;
+        let rendered: HashMap<Chunk, Neighborhood> = mgr
+            .renderable()
+            .iter()
+            .map(|&(chunk, n, _)| (chunk, n))
+            .collect();
+
+        for (&chunk, &n) in &rendered {
+            for (edge, neighbor) in Edge::iter().zip(chunk.neighbors().iter()) {
+                // Find if neighbor or any ancestor of neighbor is in `rendered`
+                let rendered_ancestor = neighbor.path().find(|x| rendered.contains_key(x));
+                let expected = match rendered_ancestor {
+                    Some(anc) => (chunk.depth - anc.depth).min(mgr.config.max_neighbor_delta),
+                    None => {
+                        if all_roots_loaded {
+                            // Neighbor must be subdivided into finer rendered descendants
+                            assert!(
+                                rendered.keys().any(|r| {
+                                    r.depth > neighbor.depth && r.path().any(|a| a == *neighbor)
+                                }),
+                                "chunk {chunk:?} edge {edge:?}: neighbor {neighbor:?} has neither rendered ancestor nor rendered descendant"
+                            );
+                        }
+                        0
+                    }
+                };
+                assert_eq!(
+                    n[edge], expected,
+                    "chunk {chunk:?} edge {edge:?}: neighborhood has {}, expected {expected} (neighbor {neighbor:?}, rendered ancestor {rendered_ancestor:?})",
+                    n[edge]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neighborhood_invariant_north_pole() {
+        let config = Config {
+            max_depth: 12,
+            max_neighbor_delta: 4,
+        };
+        let mut mgr = Manager::new(config.slots_needed(), config);
+        let dir = na::Vector3::new(1e-3f64, 1.0, 1e-3).normalize();
+        let viewpoint = na::Point3::from(dir * (1.0 + 3000.0 / 6_371_000.0));
+
+        let mut transfer = Vec::new();
+        loop {
+            transfer.clear();
+            mgr.update(&[viewpoint], &mut transfer);
+            assert_neighborhood_invariant(&mgr, false);
+            if transfer.is_empty() {
+                break;
+            }
+            for chunk in transfer.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert_neighborhood_invariant(&mgr, true);
+    }
+
+    #[test]
+    fn neighborhood_invariant_sweep() {
+        let directions = [
+            na::Vector3::new(1.0, 0.0, 0.0),
+            na::Vector3::new(-1.0, 0.0, 0.0),
+            na::Vector3::new(0.0, 1.0, 0.0),
+            na::Vector3::new(0.0, -1.0, 0.0),
+            na::Vector3::new(0.0, 0.0, 1.0),
+            na::Vector3::new(0.0, 0.0, -1.0),
+            // Face edges (cross-face boundaries)
+            na::Vector3::new(1.0, 1.0, 0.0),
+            na::Vector3::new(0.0, 1.0, -1.0),
+            na::Vector3::new(-1.0, 0.0, 1.0),
+            // Cube corners
+            na::Vector3::new(1.0, 1.0, 1.0),
+            na::Vector3::new(-1.0, -1.0, 1.0),
+        ];
+        let altitudes = [1.0, 1.0 + 3000.0 / 6_371_000.0, 1.05];
+
+        for &(max_depth, max_neighbor_delta, batch_size) in &[(6, 4, 7), (10, 2, usize::MAX)] {
+            let config = Config {
+                max_depth,
+                max_neighbor_delta,
+            };
+            let slots = config.slots_needed();
+            let mut mgr = Manager::new(slots, config);
+            let mut transfer = Vec::new();
+
+            // Sweep viewpoints on the same manager to also exercise eviction and re-streaming
+            for dir in &directions {
+                let unit = dir.normalize();
+                for &alt in &altitudes {
+                    let viewpoint = na::Point3::from(unit * alt);
+                    loop {
+                        transfer.clear();
+                        mgr.update(&[viewpoint], &mut transfer);
+                        assert_neighborhood_invariant(&mgr, false);
+                        if transfer.is_empty() {
+                            break;
+                        }
+                        for &chunk in transfer.iter().take(batch_size) {
+                            let slot = mgr.allocate(chunk).unwrap();
+                            mgr.release(slot);
+                        }
+                    }
+                    assert_neighborhood_invariant(&mgr, true);
+                }
+            }
+        }
     }
 }
