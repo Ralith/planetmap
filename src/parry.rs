@@ -28,6 +28,7 @@ use parry3d_f64::{
 };
 
 use crate::cubemap::{Coords, Edge};
+use crate::triangulation::should_flip_quad;
 
 /// Convert a `parry` vector to the nalgebra type consumed by the `cubemap` module
 fn na3f32(v: Vector) -> na::Vector3<f32> {
@@ -1142,7 +1143,15 @@ impl Quad {
             let displacement = chunk_samples[(sample.y * chunk_resolution + sample.x) as usize];
             *v = v.normalize() * (radius + f64::from(displacement));
         }
-        DisplacedQuad { corners: result }
+        DisplacedQuad {
+            corners: result,
+            flip: should_flip_quad(
+                chunk_samples,
+                chunk_resolution,
+                self.position.x,
+                self.position.y,
+            ),
+        }
     }
 
     fn triangles<'a>(
@@ -1163,12 +1172,18 @@ impl Quad {
 struct DisplacedQuad {
     /// Row-major order
     corners: [Vector; 4],
+    /// Whether to split along `p1–p2` instead of the default `p0–p3`
+    flip: bool,
 }
 
 impl DisplacedQuad {
     fn triangles(&self) -> [Triangle; 2] {
         let [p0, p1, p2, p3] = self.corners;
-        [Triangle::new(p0, p1, p3), Triangle::new(p3, p2, p0)]
+        if self.flip {
+            [Triangle::new(p0, p1, p2), Triangle::new(p1, p3, p2)]
+        } else {
+            [Triangle::new(p0, p1, p3), Triangle::new(p3, p2, p0)]
+        }
     }
 }
 
@@ -1260,6 +1275,84 @@ mod tests {
                 assert_relative_eq!(vert.length(), subdivided.radius, epsilon = 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn flipped_quad_winding_matches_default() {
+        let coords = Coords {
+            x: 0,
+            y: 0,
+            face: Face::Pz,
+        };
+        let patch = Patch::new(&coords, 1);
+        let quad = Quad::new(&patch, 1, UVec2::ZERO);
+        let flat_samples = [0.0f32; 4];
+        let default_quad = quad.displace(1.0, 2, &flat_samples);
+        assert!(!default_quad.flip);
+        let flipped_quad = DisplacedQuad {
+            corners: default_quad.corners,
+            flip: true,
+        };
+
+        for tri in default_quad.triangles() {
+            let n = tri.normal().unwrap();
+            assert!(n.z > 0.0, "default triangle normal must point outward: {n}");
+        }
+        for tri in flipped_quad.triangles() {
+            let n = tri.normal().unwrap();
+            assert!(n.z > 0.0, "flipped triangle normal must point outward: {n}");
+        }
+    }
+
+    #[test]
+    fn parry_ridge_uses_flipped_diagonal() {
+        /// Terrain with a sharp ridge along the `p1–p2` diagonal (`x + y == 3`) on a 5×5 chunk.
+        struct RidgeTerrain;
+        impl Terrain for RidgeTerrain {
+            fn sample(&self, _: &Coords, out: &mut [f32]) {
+                let res = self.chunk_resolution();
+                for y in 0..res {
+                    for x in 0..res {
+                        let d = (x as i32 + y as i32 - 3).abs() as f32;
+                        out[(y * res + x) as usize] = 100.0 - 50.0 * d;
+                    }
+                }
+            }
+            fn face_resolution(&self) -> u32 {
+                256
+            }
+            fn chunk_resolution(&self) -> u32 {
+                5
+            }
+            fn max_height(&self) -> f32 {
+                100.0
+            }
+            fn min_height(&self) -> f32 {
+                -200.0
+            }
+        }
+
+        const RADIUS: f64 = 10_000.0;
+        let planet = Planet::new(Arc::new(RidgeTerrain), 32, RADIUS);
+        let coords = Coords {
+            x: 128,
+            y: 128,
+            face: Face::Pz,
+        };
+        let patch = Patch::new(&coords, 256);
+
+        // Quad (1, 1) spans [0.25, 0.5] × [0.25, 0.5] in patch space. Its center (0.375, 0.375)
+        // lies directly on the p1–p2 ridge (height 100), whereas an unflipped p0–p3 diagonal would
+        // interpolate between h00=50 and h11=50 (height 50).
+        let dir = patch.get(&Vec2::new(0.375, 0.375)).normalize();
+        let origin = dir * (RADIUS + 200.0);
+        let hit = planet
+            .cast_local_ray_and_get_normal(&Ray::new(origin, -dir), 500.0, true)
+            .expect("ray should hit ridge");
+
+        let hit_radius = (origin - dir * hit.time_of_impact).length();
+        assert_relative_eq!(hit_radius, RADIUS + 100.0, epsilon = 0.5);
+        assert!(hit.normal.dot(dir) > 0.0, "hit normal must face outward");
     }
 
     fn ball_contacts(planet: &Planet, pos: Vector, radius: Real) -> usize {
