@@ -694,7 +694,7 @@ fn warp_ps<S: Simd, N: RealField + SimdElement, F: SimdFloat<S, Element = N>>(x:
 }
 
 /// Derivative of `warp`
-fn dwarp<N: RealField + Copy>(x: N) -> N {
+pub(crate) fn dwarp<N: RealField + Copy>(x: N) -> N {
     let x2 = x * x;
     (na::convert::<_, N>(0.61947217107) * x2 + na::convert::<_, N>(0.391640550579)) * x2
         + na::convert::<_, N>(0.745558715593)

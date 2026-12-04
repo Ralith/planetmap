@@ -37,25 +37,20 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Number of slots needed by this config to represent maximum detail for a worst-case viewpoint
+    /// Number of slots needed by this config to represent maximum detail for a single worst-case
+    /// viewpoint at or above the unit sphere's surface
     pub fn slots_needed(&self) -> usize {
-        Face::iter()
-            .map(Chunk::root)
-            .map(|x| self.slots_needed_inner(&x))
-            .sum()
-    }
-
-    fn slots_needed_inner(&self, chunk: &Chunk) -> usize {
-        let viewpoint = na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize());
-        if chunk.depth == self.max_depth || !needs_subdivision(chunk, &viewpoint) {
-            return 1;
+        // Upper bound derived from `needs_subdivision`: for depth >= 4, the warp-compensated
+        // subdivision ellipse has constant area in cubemap space and encloses at most 17 chunk
+        // centers per depth (17 * 4 = 68 children per level) across all viewpoints and lattice
+        // alignments on the unit sphere.
+        match self.max_depth {
+            0 => 6,
+            1 => 26,
+            2 => 78,
+            3 => 138,
+            d => 186 + 68 * (d as usize - 4),
         }
-        chunk
-            .children()
-            .iter()
-            .map(|x| self.slots_needed_inner(x))
-            .sum::<usize>()
-            + 1
     }
 }
 
@@ -311,19 +306,27 @@ struct ChunkState {
 }
 
 fn needs_subdivision(chunk: &Chunk, viewpoint: &na::Point3<f64>) -> bool {
-    // Half-angle of the cone whose edges are simultaneously tangent to the edges of a pair of
-    // circles inscribed on a chunk at depth D and a neighbor of that chunk at depth D+1. Setting a
-    // threshold larger than this leads to LoD deltas greater than 1 across edges.
-    let max_half_angle = 1.0f64.atan2(10.0f64.sqrt());
+    // On a flat grid of squares of side L, a threshold of R = (sqrt(10) / 2) * L (i.e. R^2 = 2.5 *
+    // L^2, half-angle atan2(1, sqrt(10))) prevents LoD deltas > 1 across edges. On the warped
+    // cubemap sphere, we scale L by the local spherical area factor sqrt(J) so detail is uniform
+    // across the planet, multiplied by 1.30 (just above the ~1.282 analytical minimum required to
+    // keep LoD deltas <= 1 despite edge anisotropy and corner shear).
+    const SCALE_SQ: f64 = 1.30 * 1.30;
 
-    let center = na::Point3::from(chunk.origin().into_inner());
-    if center.coords.dot(&viewpoint.coords) < 0.0 {
+    let edge_length = chunk.edge_length::<f64>();
+    let u = (f64::from(chunk.coords.x) + 0.5) * edge_length - 1.0;
+    let v = (f64::from(chunk.coords.y) + 0.5) * edge_length - 1.0;
+    let wu = crate::cubemap::warp(u);
+    let wv = crate::cubemap::warp(v);
+    let r2 = wu * wu + wv * wv + 1.0;
+    let r = r2.sqrt();
+    let center = chunk.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
+    if center.dot(&viewpoint.coords) < 0.0 {
         return false;
     }
-    let distance = na::distance(&center, viewpoint);
-    // Half-angle of the circular cone from the camera containing an inscribed sphere
-    let half_angle = (chunk.edge_length::<f64>() * 0.5).atan2(distance);
-    half_angle >= max_half_angle
+    let dist_sq = (center - viewpoint.coords).norm_squared();
+    let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
+    dist_sq <= 2.5 * SCALE_SQ * edge_length * edge_length * jacobian
 }
 
 #[cfg(test)]
@@ -347,17 +350,38 @@ mod test {
 
     #[test]
     fn slots_needed() {
-        let viewpoint = na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize());
-        for max_depth in 0..12 {
+        let viewpoints = [
+            na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+            na::Point3::from(na::Vector3::new(0.0, 1.0, 1.0).normalize()),
+            na::Point3::from(na::Vector3::new(0.0, 0.0, 1.0)),
+            na::Point3::from(na::Vector3::new(0.2873, 1.0, 1.0).normalize()),
+            na::Point3::from(na::Vector3::new(0.66, 0.66, 1.0).normalize()),
+            na::Point3::from(na::Vector3::new(0.25, 0.75, 1.0).normalize()),
+            na::Point3::from(na::Vector3::new(0.0, 0.99, 1.0).normalize()),
+        ];
+        for max_depth in 0..=12 {
             let config = Config {
                 max_depth,
                 ..Config::default()
             };
             let needed = config.slots_needed();
-            let mut mgr = Manager::new(2048, config);
-            let mut transfers = Vec::new();
-            mgr.update(&[viewpoint], &mut transfers);
-            assert_eq!(transfers.len(), needed);
+            let mut max_transfers = 0;
+            for &viewpoint in &viewpoints {
+                let mut mgr = Manager::new(2048, config.clone());
+                let mut transfers = Vec::new();
+                mgr.update(&[viewpoint], &mut transfers);
+                assert!(
+                    transfers.len() <= needed,
+                    "max_depth={max_depth}, viewpoint={viewpoint:?}: needed {needed}, got {}",
+                    transfers.len()
+                );
+                max_transfers = max_transfers.max(transfers.len());
+            }
+            // Verify the bound is reasonably tight (within 10% of observed max)
+            assert!(
+                needed <= max_transfers + max_transfers / 10,
+                "max_depth={max_depth}: bound {needed} is too loose for observed max {max_transfers}"
+            );
         }
     }
 
@@ -569,6 +593,8 @@ mod test {
             na::Vector3::new(1.0, 1.0, 0.0),
             na::Vector3::new(0.0, 1.0, -1.0),
             na::Vector3::new(-1.0, 0.0, 1.0),
+            na::Vector3::new(0.2873, 1.0, 1.0),
+            na::Vector3::new(0.415, 1.0, 1.0),
             // Cube corners
             na::Vector3::new(1.0, 1.0, 1.0),
             na::Vector3::new(-1.0, -1.0, 1.0),
@@ -602,6 +628,27 @@ mod test {
                         }
                     }
                     assert_neighborhood_invariant(&mgr, true);
+                    for &(chunk, n, _) in mgr.renderable() {
+                        assert!(
+                            chunk.depth == max_depth || !needs_subdivision(&chunk, &viewpoint),
+                            "cache ran out of slots before reaching target LoD for {viewpoint:?} at max_depth={max_depth}"
+                        );
+                        for (edge, neighbor) in Edge::iter().zip(chunk.neighbors().iter()) {
+                            // Root faces can be culled by the hemisphere check even while an
+                            // adjacent face's depth-1 child subdivides along the shared edge.
+                            if n[edge] > 1 {
+                                let anc = neighbor
+                                    .path()
+                                    .find(|x| mgr.renderable().iter().any(|&(r, _, _)| r == *x))
+                                    .unwrap();
+                                assert!(
+                                    anc.origin::<f64>().dot(&viewpoint.coords) < 0.0,
+                                    "chunk {chunk:?} edge {edge:?} has LoD delta {} > 1 against non-culled ancestor {anc:?} for {viewpoint:?}",
+                                    n[edge]
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
