@@ -497,7 +497,7 @@ impl QueryDispatcher for PlanetDispatcher {
             return Ok(compute_toi(pos12, vel12, p1, g2, options, false));
         }
         if let Some(p2) = g2.as_shape::<Planet>() {
-            return Ok(compute_toi(&pos12.inverse(), -vel12, p2, g1, options, true));
+            return Ok(compute_toi(pos12, vel12, p2, g1, options, true));
         }
         Err(Unsupported)
     }
@@ -573,9 +573,17 @@ fn compute_toi(
     // TODO after https://github.com/dimforge/parry/issues/8
     let dispatcher = DefaultQueryDispatcher;
     // TODO: Raycast vs. minkowski sum of chunk bounds and bounding sphere?
+    let (pos_planet_other, vel_in_planet) = if flipped {
+        let pos_planet_other = pos12.inverse();
+        (pos_planet_other, -(pos_planet_other.rotation * vel12))
+    } else {
+        (*pos12, vel12)
+    };
     let aabb = {
-        let start = other.compute_aabb(pos12);
-        let end = start.transform_by(&Pose::from_translation(options.max_time_of_impact * vel12));
+        let start = other.compute_aabb(&pos_planet_other);
+        let end = start.transform_by(&Pose::from_translation(
+            options.max_time_of_impact * vel_in_planet,
+        ));
         start.merged(&end)
     };
     let mut closest = None::<ShapeCastHit>;
@@ -584,7 +592,7 @@ fn compute_toi(
         &aabb,
         |_, slot, index, triangle| {
             let impact = if flipped {
-                dispatcher.cast_shapes(&pos12.inverse(), -vel12, other, triangle, options)
+                dispatcher.cast_shapes(pos12, vel12, other, triangle, options)
             } else {
                 dispatcher.cast_shapes(pos12, vel12, triangle, other, options)
             };
@@ -1466,6 +1474,35 @@ mod tests {
         assert_relative_eq!(impact.witness2, Vector::new(-ball.radius, 0.0, 0.0));
         assert_relative_eq!(impact.normal1, Vector::X);
         assert_relative_eq!(impact.normal2, -Vector::X);
+
+        // Flipped order (ball as g1, planet as g2) with a 90-degree relative rotation:
+        // Ball is at (PLANET_RADIUS + DISTANCE, 0, 0) in planet space, rotated +90 deg around Z.
+        // Moving toward the planet (-X in planet space) corresponds to planet moving +Y in ball's frame.
+        let pos_planet_ball = Pose::from_parts(
+            Vector::new(PLANET_RADIUS + DISTANCE, 0.0, 0.0),
+            Rotation::from_axis_angle(Vector::Z, std::f64::consts::FRAC_PI_2),
+        );
+        let pos_ball_planet = pos_planet_ball.inverse();
+        let impact = PlanetDispatcher
+            .cast_shapes(
+                &pos_ball_planet,
+                Vector::new(0.0, -1.0, 0.0),
+                &ball,
+                &planet,
+                ShapeCastOptions {
+                    max_time_of_impact: 100.0,
+                    stop_at_penetration: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("flipped rotated toi not found");
+        assert_eq!(impact.status, ShapeCastStatus::Converged);
+        assert_relative_eq!(impact.time_of_impact, DISTANCE - ball.radius);
+        assert_relative_eq!(impact.witness1, Vector::new(0.0, ball.radius, 0.0));
+        assert_relative_eq!(impact.witness2, Vector::new(PLANET_RADIUS, 0.0, 0.0));
+        assert_relative_eq!(impact.normal1, Vector::Y);
+        assert_relative_eq!(impact.normal2, Vector::X);
     }
 
     #[test]
