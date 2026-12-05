@@ -2,7 +2,10 @@ use criterion::{criterion_group, criterion_main, Criterion};
 #[cfg(feature = "parry")]
 use parry3d_f64::{
     math::{Pose, Vector},
-    query::{PointQuery, QueryDispatcher, Ray, RayCast},
+    query::{
+        ContactManifold, PersistentQueryDispatcher, PointQuery, QueryDispatcher, Ray, RayCast,
+        ShapeCastOptions,
+    },
     shape::Ball,
 };
 
@@ -119,6 +122,120 @@ fn collision(c: &mut Criterion) {
                 Vector::new(PLANET_RADIUS + 1.0, 0.0, 0.0),
                 true,
             )
+        });
+    });
+
+    let large_ball = Ball { radius: 500.0 };
+    c.bench_function("contact manifolds", |b| {
+        let mut manifolds = Vec::<ContactManifold<(), ()>>::new();
+        let mut workspace = None;
+        let pos = Pose::translation(PLANET_RADIUS + 499.0, 500.0, 500.0);
+        b.iter(|| {
+            PlanetDispatcher
+                .contact_manifolds(
+                    &pos,
+                    &planet,
+                    &large_ball,
+                    0.0,
+                    &mut manifolds,
+                    &mut workspace,
+                )
+                .unwrap();
+            std::hint::black_box(manifolds.len());
+        });
+    });
+
+    c.bench_function("contact manifolds high altitude", |b| {
+        let mut manifolds = Vec::<ContactManifold<(), ()>>::new();
+        let mut workspace = None;
+        let pos = Pose::translation(PLANET_RADIUS + 1000.0, 500.0, 500.0);
+        b.iter(|| {
+            PlanetDispatcher
+                .contact_manifolds(&pos, &planet, &ball, 0.0, &mut manifolds, &mut workspace)
+                .unwrap();
+            std::hint::black_box(manifolds.len());
+        });
+    });
+
+    let shared_planet = Arc::new(Planet::new(
+        Arc::new(FlatTerrain::new(2u32.pow(12), 17)),
+        32,
+        PLANET_RADIUS,
+    ));
+    c.bench_function("contact manifolds parallel", |b| {
+        b.iter(|| {
+            std::thread::scope(|s| {
+                for i in 0..4 {
+                    let planet = &shared_planet;
+                    s.spawn(move || {
+                        let mut manifolds = Vec::<ContactManifold<(), ()>>::new();
+                        let mut workspace = None;
+                        let offset = 200.0 * i as f64;
+                        let pos = Pose::translation(PLANET_RADIUS + 499.0, offset, offset);
+                        for _ in 0..16 {
+                            PlanetDispatcher
+                                .contact_manifolds(
+                                    &pos,
+                                    planet.as_ref(),
+                                    &large_ball,
+                                    0.0,
+                                    &mut manifolds,
+                                    &mut workspace,
+                                )
+                                .unwrap();
+                        }
+                        std::hint::black_box(manifolds.len());
+                    });
+                }
+            });
+        });
+    });
+
+    let cast_ball = Ball { radius: 200.0 };
+    c.bench_function("cast shapes", |b| {
+        let pos = Pose::translation(PLANET_RADIUS + 600.0, 500.0, 500.0);
+        let vel = Vector::new(-1.0, 0.0, 0.0);
+        let options = ShapeCastOptions {
+            max_time_of_impact: 2000.0,
+            stop_at_penetration: false,
+            ..Default::default()
+        };
+        b.iter(|| {
+            std::hint::black_box(
+                PlanetDispatcher
+                    .cast_shapes(&pos, vel, &planet, &cast_ball, options)
+                    .unwrap(),
+            );
+        });
+    });
+
+    c.bench_function("long raycast high", |b| {
+        let ray = Ray {
+            origin: Vector::new(PLANET_RADIUS + 100.0, 0.0, 0.0),
+            dir: Vector::Y,
+        };
+        b.iter(|| {
+            std::hint::black_box(planet.cast_local_ray(&ray, 1e4, true));
+        });
+    });
+
+    let churn_planet = Planet::new(
+        Arc::new(FlatTerrain::new(2u32.pow(12), 33)),
+        2,
+        PLANET_RADIUS,
+    );
+    let churn_points = [
+        Vector::new(PLANET_RADIUS, 0.0, 0.0),
+        Vector::new(-PLANET_RADIUS, 0.0, 0.0),
+        Vector::new(0.0, PLANET_RADIUS, 0.0),
+        Vector::new(0.0, -PLANET_RADIUS, 0.0),
+    ];
+    c.bench_function("cache churn", |b| {
+        let mut i = 0usize;
+        b.iter(|| {
+            let p = churn_points[i & 3];
+            i += 1;
+            std::hint::black_box(churn_planet.project_local_point(p, false));
         });
     });
 }
