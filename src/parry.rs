@@ -217,7 +217,20 @@ impl Planet {
                 self.radius,
                 self.chunk_resolution,
                 &data.samples,
-                |index, triangle| f(&chunk_coords, slot, index, &triangle),
+                |index, triangle| {
+                    let mins = triangle.a.min(triangle.b).min(triangle.c);
+                    let maxs = triangle.a.max(triangle.b).max(triangle.c);
+                    if mins.x > aabb.maxs.x
+                        || maxs.x < aabb.mins.x
+                        || mins.y > aabb.maxs.y
+                        || maxs.y < aabb.mins.y
+                        || mins.z > aabb.maxs.z
+                        || maxs.z < aabb.mins.z
+                    {
+                        return true;
+                    }
+                    f(&chunk_coords, slot, index, &triangle)
+                },
             )
         };
         // Iterate over each overlapping chunk
