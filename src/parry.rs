@@ -141,7 +141,11 @@ impl Planet {
                 return (slot, cache.slots.get_mut(slot).clone());
             }
         }
-        let data = Arc::new(ChunkData::new(*coords, self.sample(coords)));
+        let data = Arc::new(ChunkData::new(
+            *coords,
+            self.terrain.face_resolution(),
+            self.sample(coords),
+        ));
         let cache = &mut *self.cache.lock().unwrap();
         match cache.index.entry(*coords) {
             hash_map::Entry::Occupied(e) => {
@@ -203,17 +207,18 @@ impl Planet {
                 // Short-circuit if `other` is way above or below this chunk
                 return true;
             }
-            let patch = Patch::new(&chunk_coords, face_res);
-            for quad in patch.quads_within(aabb, self.chunk_resolution) {
-                for (index, triangle) in
-                    quad.triangles(self.radius, self.chunk_resolution, &data.samples)
-                {
-                    if !f(&chunk_coords, slot, index, &triangle) {
-                        return false;
-                    }
-                }
-            }
-            true
+            let Some((lower, upper)) = data.patch.quad_range_within(aabb, self.chunk_resolution)
+            else {
+                return true;
+            };
+            data.patch.map_triangles_in_range(
+                lower,
+                upper,
+                self.radius,
+                self.chunk_resolution,
+                &data.samples,
+                |index, triangle| f(&chunk_coords, slot, index, &triangle),
+            )
         };
         // Iterate over each overlapping chunk
         if bounds.radius() >= distance {
@@ -259,7 +264,6 @@ impl RayCast for Planet {
     ) -> Option<RayIntersection> {
         // Find the chunk containing the ray origin
         let mut chunk = Coords::from_vector(self.terrain.face_resolution(), &na3f32(ray.origin));
-        let mut patch = Patch::new(&chunk, self.terrain.face_resolution());
         let mut ray = *ray;
         let mut elapsed_toi = 0.0;
 
@@ -277,7 +281,7 @@ impl RayCast for Planet {
             let mut maybe_hit = None;
             let edge = walk_patch(
                 self.chunk_resolution - 1,
-                &patch,
+                &data.patch,
                 &ray,
                 remaining_toi,
                 |quad| {
@@ -313,7 +317,6 @@ impl RayCast for Planet {
                 None => return None,
                 Some((edge, toi)) => {
                     chunk = chunk.neighbors(self.terrain.face_resolution())[edge];
-                    patch = Patch::new(&chunk, self.terrain.face_resolution());
                     ray.origin += ray.dir * toi;
                     elapsed_toi += toi;
                 }
@@ -368,14 +371,24 @@ impl PointQuery for Planet {
         let coords = Coords::from_vector(self.terrain.face_resolution(), &na3f32(pt));
         let distance2 = |x: Vector| x.distance_squared(pt);
         let (slot, data) = self.get_chunk(&coords);
-        let patch = Patch::new(&coords, self.terrain.face_resolution());
-        let (idx, (mut nearest, feature)) = patch
-            .triangles(self.radius, self.chunk_resolution, &data.samples)
-            .map(|(i, tri)| (i, tri.project_local_point_and_get_feature(pt)))
-            .min_by(|(_, (x, _)), (_, (y, _))| {
-                distance2(x.point).partial_cmp(&distance2(y.point)).unwrap()
-            })
-            .unwrap();
+        let quad_max = self.chunk_resolution - 2;
+        let mut best: Option<(u32, PointProjection, FeatureId, f64)> = None;
+        data.patch.map_triangles_in_range(
+            UVec2::ZERO,
+            UVec2::splat(quad_max),
+            self.radius,
+            self.chunk_resolution,
+            &data.samples,
+            |idx, tri| {
+                let (proj, feature) = tri.project_local_point_and_get_feature(pt);
+                let d2 = distance2(proj.point);
+                if best.as_ref().is_none_or(|b| d2 < b.3) {
+                    best = Some((idx, proj, feature, d2));
+                }
+                true
+            },
+        );
+        let (idx, mut nearest, feature, _) = best.unwrap();
         // TODO: Check neighborhood, so we don't miss as many cliff faces
         nearest.subshape = self.subshape_id(slot, idx);
         (nearest, feature)
@@ -442,13 +455,14 @@ impl Cache {
 #[derive(Debug, Clone)]
 struct ChunkData {
     samples: Box<[f32]>,
+    patch: Patch,
     coords: Coords,
     min: f32,
     max: f32,
 }
 
 impl ChunkData {
-    fn new(coords: Coords, samples: Box<[f32]>) -> Self {
+    fn new(coords: Coords, face_resolution: u32, samples: Box<[f32]>) -> Self {
         let mut iter = samples.iter().cloned();
         let first = iter.next().expect("empty sample array");
         let mut min = first;
@@ -462,6 +476,7 @@ impl ChunkData {
         }
         Self {
             samples,
+            patch: Patch::new(&coords, face_resolution),
             coords,
             min,
             max,
@@ -1155,6 +1170,7 @@ impl Patch {
             .clamp(Vec2::ZERO, Vec2::ONE)
     }
 
+    #[cfg(test)]
     fn quads(&self, chunk_resolution: u32) -> impl Iterator<Item = Quad> + '_ {
         let quad_resolution = chunk_resolution - 1;
         (0..quad_resolution).flat_map(move |y| {
@@ -1162,21 +1178,7 @@ impl Patch {
         })
     }
 
-    fn quads_within<'a>(
-        &'a self,
-        aabb: &Aabb,
-        chunk_resolution: u32,
-    ) -> impl Iterator<Item = Quad> + 'a {
-        self.quads_within_inner(aabb, chunk_resolution)
-            .into_iter()
-            .flatten()
-    }
-
-    fn quads_within_inner<'a>(
-        &'a self,
-        aabb: &Aabb,
-        chunk_resolution: u32,
-    ) -> Option<impl Iterator<Item = Quad> + 'a> {
+    fn quad_range_within(&self, aabb: &Aabb, chunk_resolution: u32) -> Option<(UVec2, UVec2)> {
         let quad_resolution = chunk_resolution - 1;
         let verts = aabb.vertices();
         let mut lower = Vec2::splat(f64::INFINITY);
@@ -1191,27 +1193,112 @@ impl Patch {
                 break;
             }
         }
-        let (lower, upper) = if all_valid {
+        if all_valid {
             if lower.x > 1.0 || lower.y > 1.0 || upper.x < 0.0 || upper.y < 0.0 {
                 return None;
             }
             let discretize = |x: f64| {
                 ((x.clamp(0.0, 1.0) * quad_resolution as f64) as u32).min(quad_resolution - 1)
             };
-            (
+            Some((
                 UVec2::new(discretize(lower.x), discretize(lower.y)),
                 UVec2::new(discretize(upper.x), discretize(upper.y)),
-            )
+            ))
         } else {
             // At least one AABB corner is coplanar with or behind the patch; fall back to the full
             // chunk conservatively.
-            (UVec2::ZERO, UVec2::splat(quad_resolution - 1))
-        };
-        Some((lower.y..=upper.y).flat_map(move |y| {
-            (lower.x..=upper.x).map(move |x| Quad::new(self, quad_resolution, UVec2::new(x, y)))
-        }))
+            Some((UVec2::ZERO, UVec2::splat(quad_resolution - 1)))
+        }
     }
 
+    /// Invoke `f` on every triangle in the inclusive quad range `[lower, upper]`, deduplicating
+    /// vertex interpolation and normalization across shared quad corners.
+    ///
+    /// Returns `false` if `f` requested early exit.
+    fn map_triangles_in_range(
+        &self,
+        lower: UVec2,
+        upper: UVec2,
+        radius: f64,
+        chunk_resolution: u32,
+        samples: &[f32],
+        mut f: impl FnMut(u32, Triangle) -> bool,
+    ) -> bool {
+        let quad_resolution = chunk_resolution - 1;
+        let inv_quad_res = 1.0 / f64::from(quad_resolution);
+
+        // Fast path for a single quad: avoid filling a vertex grid buffer.
+        if lower == upper {
+            let quad = Quad::new(self, quad_resolution, lower);
+            let base_idx = quad.index(chunk_resolution) << 1;
+            for (i, tri) in quad
+                .displace(radius, chunk_resolution, samples)
+                .triangles()
+                .into_iter()
+                .enumerate()
+            {
+                if !f(base_idx | i as u32, tri) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        let vx_count = (upper.x - lower.x + 2) as usize;
+        let vy_count = (upper.y - lower.y + 2) as usize;
+
+        const STACK_ROW_CAP: usize = 65;
+        let mut stack_buf = [Vector::ZERO; STACK_ROW_CAP * 2];
+        let mut heap_buf;
+        let (mut prev_row, mut curr_row): (&mut [Vector], &mut [Vector]) =
+            if vx_count <= STACK_ROW_CAP {
+                let (a, b) = stack_buf.split_at_mut(STACK_ROW_CAP);
+                (&mut a[..vx_count], &mut b[..vx_count])
+            } else {
+                heap_buf = vec![Vector::ZERO; vx_count * 2];
+                heap_buf.split_at_mut(vx_count)
+            };
+
+        let fill_row = |sy: u32, row: &mut [Vector]| {
+            let py = f64::from(sy) * inv_quad_res;
+            let sample_row = (sy * chunk_resolution) as usize;
+            for (dx, dst) in row.iter_mut().enumerate() {
+                let sx = lower.x + dx as u32;
+                let dir = self.get(&Vec2::new(f64::from(sx) * inv_quad_res, py));
+                let displacement = samples[sample_row + sx as usize];
+                *dst = dir.normalize() * (radius + f64::from(displacement));
+            }
+        };
+
+        fill_row(lower.y, prev_row);
+        for dy in 0..(vy_count - 1) {
+            let y = lower.y + dy as u32;
+            fill_row(y + 1, curr_row);
+            for dx in 0..(vx_count - 1) {
+                let x = lower.x + dx as u32;
+                let quad = DisplacedQuad {
+                    corners: [
+                        prev_row[dx],
+                        prev_row[dx + 1],
+                        curr_row[dx],
+                        curr_row[dx + 1],
+                    ],
+                    flip: should_flip_quad(samples, chunk_resolution, x, y),
+                };
+                let base_idx = (y * quad_resolution + x) << 1;
+                for (i, tri) in quad.triangles().into_iter().enumerate() {
+                    if !f(base_idx | i as u32, tri) {
+                        return false;
+                    }
+                }
+            }
+            std::mem::swap(&mut prev_row, &mut curr_row);
+        }
+
+        true
+    }
+
+    #[cfg(test)]
     fn triangles<'a>(
         &'a self,
         radius: f64,
@@ -1268,20 +1355,6 @@ impl Quad {
                 self.position.y,
             ),
         }
-    }
-
-    fn triangles<'a>(
-        &'a self,
-        radius: f64,
-        chunk_resolution: u32,
-        samples: &'a [f32],
-    ) -> impl Iterator<Item = (u32, Triangle)> + 'a {
-        let index = self.index(chunk_resolution);
-        self.displace(radius, chunk_resolution, samples)
-            .triangles()
-            .into_iter()
-            .enumerate()
-            .map(move |(i, tri)| ((index << 1) | i as u32, tri))
     }
 }
 
@@ -2121,15 +2194,21 @@ mod tests {
 
         // Zero-thickness AABB lying directly on the x == 1.0 boundary must not be culled.
         let boundary = Aabb::new(Vector::new(1.0, 0.2, 1.0), Vector::new(1.0, 0.8, 1.0));
-        assert!(patch.quads_within(&boundary, 5).count() > 0);
+        assert!(patch.quad_range_within(&boundary, 5).is_some());
 
         // AABB with vertices coplanar with the patch (z == 0) or behind the origin (z < 0) must
         // not panic and should fall back to all quads.
         let coplanar = Aabb::new(Vector::new(0.0, 0.0, 0.0), Vector::new(1.0, 1.0, 1.0));
-        assert_eq!(patch.quads_within(&coplanar, 5).count(), 16);
+        assert_eq!(
+            patch.quad_range_within(&coplanar, 5),
+            Some((UVec2::ZERO, UVec2::splat(3)))
+        );
 
         let behind = Aabb::new(Vector::new(0.0, 0.0, -1.0), Vector::new(1.0, 1.0, 1.0));
-        assert_eq!(patch.quads_within(&behind, 5).count(), 16);
+        assert_eq!(
+            patch.quad_range_within(&behind, 5),
+            Some((UVec2::ZERO, UVec2::splat(3)))
+        );
     }
 
     #[test]
