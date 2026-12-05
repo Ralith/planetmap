@@ -211,7 +211,7 @@ fn collision(c: &mut Criterion) {
 
     c.bench_function("cast shapes glancing", |b| {
         let pos = Pose::translation(PLANET_RADIUS + 400.0, 500.0, 500.0);
-        let vel = Vector::new(-0.25, 1.0, 0.0).normalize();
+        let vel = Vector::new(-0.25, 1.0, 1.0).normalize();
         let options = ShapeCastOptions {
             max_time_of_impact: 3000.0,
             stop_at_penetration: false,
