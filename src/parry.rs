@@ -1146,7 +1146,8 @@ fn compute_manifolds<ManifoldData, ContactData>(
 
         let manifold = &mut manifolds[tri_state.manifold_index];
 
-        // TODO: Nonconvex, postprocess contact `fid`s once parry's feature ID story is worked out
+        // TODO: Supply `NormalConstraints` for internal quad/triangle edges to avoid ghost
+        // collisions when sliding across seams.
         if flipped {
             let _ = dispatcher.contact_manifold_convex_convex(
                 pos12, other, triangle, None, None, prediction, manifold,
