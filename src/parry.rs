@@ -27,7 +27,7 @@ use parry3d_f64::{
     utils::PoseOpt,
 };
 
-use crate::cubemap::{Coords, Edge};
+use crate::cubemap::{Coords, Edge, Face};
 use crate::triangulation::should_flip_quad;
 
 /// Convert a `parry` vector to the nalgebra type consumed by the `cubemap` module
@@ -154,28 +154,47 @@ impl Planet {
     ) {
         let dir = bounds.center();
         let distance = dir.length();
+        let face_res = self.terrain.face_resolution();
         let cache = &mut *self.cache.lock().unwrap();
-        // Iterate over each overlapping chunk
-        'outer: for chunk_coords in Coords::neighborhood(
-            self.terrain.face_resolution(),
-            na3f32(dir),
-            bounds.radius().atan2(distance) as f32,
-        ) {
+        let mut visit_chunk = |chunk_coords: Coords| -> bool {
             let (slot, data) = cache.get(self, &chunk_coords);
             if self.radius + data.max as f64 + bounds.radius() < distance
                 || self.radius + data.min as f64 - bounds.radius() > distance
             {
                 // Short-circuit if `other` is way above or below this chunk
-                continue;
+                return true;
             }
-            let patch = Patch::new(&chunk_coords, self.terrain.face_resolution());
+            let patch = Patch::new(&chunk_coords, face_res);
             for quad in patch.quads_within(aabb, self.chunk_resolution) {
                 for (index, triangle) in
                     quad.triangles(self.radius, self.chunk_resolution, &data.samples)
                 {
                     if !f(&chunk_coords, slot, index, &triangle) {
-                        break 'outer;
+                        return false;
                     }
+                }
+            }
+            true
+        };
+        // Iterate over each overlapping chunk
+        if bounds.radius() >= distance {
+            'outer: for face in Face::iter() {
+                for y in 0..face_res {
+                    for x in 0..face_res {
+                        if !visit_chunk(Coords { x, y, face }) {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        } else {
+            for chunk_coords in Coords::neighborhood(
+                face_res,
+                na3f32(dir),
+                (bounds.radius() / distance).asin() as f32,
+            ) {
+                if !visit_chunk(chunk_coords) {
+                    break;
                 }
             }
         }
@@ -1731,6 +1750,41 @@ mod tests {
         assert!(planet
             .cast_local_ray_and_get_normal(&ray, hit.time_of_impact - 10.0, true)
             .is_none());
+    }
+
+    #[test]
+    fn large_sphere_cone_and_origin_query() {
+        // Sphere with r/d = 0.7: atan2(0.7, 1) ≈ 35° would miss chunks between 35° and 44.4°
+        // (asin(0.7)), whereas asin includes them.
+        const RADIUS: f64 = 10.0;
+        let planet = Planet::new(Arc::new(FlatTerrain::new(8, 3)), 512, RADIUS);
+        let center = Vector::new(RADIUS, 0.0, 0.0);
+        let sphere_radius = 7.0;
+        let bounds = BoundingSphere::new(center, sphere_radius);
+        let aabb = Aabb::from_half_extents(center, Vector::splat(sphere_radius));
+
+        let mut max_angle = 0.0f64;
+        planet.map_elements_in_local_sphere(&bounds, &aabb, |_, _, _, tri| {
+            for v in [tri.a, tri.b, tri.c] {
+                let angle = (v.normalize().dot(Vector::X)).clamp(-1.0, 1.0).acos();
+                max_angle = max_angle.max(angle);
+            }
+            true
+        });
+        assert!(
+            max_angle > (0.7f64).atan(),
+            "expected visited triangles past atan2 cone angle, got max_angle={max_angle}"
+        );
+
+        // Sphere centered at the origin (distance == 0) must not panic or produce NaN.
+        let origin_bounds = BoundingSphere::new(Vector::ZERO, RADIUS + 1.0);
+        let origin_aabb = Aabb::from_half_extents(Vector::ZERO, Vector::splat(RADIUS + 1.0));
+        let mut count = 0usize;
+        planet.map_elements_in_local_sphere(&origin_bounds, &origin_aabb, |_, _, _, _| {
+            count += 1;
+            true
+        });
+        assert!(count > 0);
     }
 
     #[test]
