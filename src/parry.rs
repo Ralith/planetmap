@@ -928,14 +928,7 @@ where
         if let Some(p1) = g1.as_shape::<Planet>() {
             if let Some(composite) = g2.as_composite_shape() {
                 compute_manifolds_vs_composite(
-                    pos12,
-                    &pos12.inverse(),
-                    p1,
-                    composite,
-                    prediction,
-                    manifolds,
-                    workspace,
-                    false,
+                    pos12, p1, composite, prediction, manifolds, workspace, false,
                 );
             } else {
                 compute_manifolds(pos12, p1, g2, prediction, manifolds, workspace, false);
@@ -945,25 +938,10 @@ where
         if let Some(p2) = g2.as_shape::<Planet>() {
             if let Some(composite) = g1.as_composite_shape() {
                 compute_manifolds_vs_composite(
-                    &pos12.inverse(),
-                    pos12,
-                    p2,
-                    composite,
-                    prediction,
-                    manifolds,
-                    workspace,
-                    true,
+                    pos12, p2, composite, prediction, manifolds, workspace, true,
                 );
             } else {
-                compute_manifolds(
-                    &pos12.inverse(),
-                    p2,
-                    g1,
-                    prediction,
-                    manifolds,
-                    workspace,
-                    true,
-                );
+                compute_manifolds(pos12, p2, g1, prediction, manifolds, workspace, true);
             }
             return Ok(());
         }
@@ -1007,8 +985,11 @@ fn compute_manifolds<ManifoldData, ContactData>(
     workspace.phase ^= true;
     let phase = workspace.phase;
 
-    let bounds = other.compute_bounding_sphere(pos12).loosened(prediction);
-    let aabb = other.compute_aabb(pos12).loosened(prediction);
+    let pos_planet_other = if flipped { pos12.inverse() } else { *pos12 };
+    let bounds = other
+        .compute_bounding_sphere(&pos_planet_other)
+        .loosened(prediction);
+    let aabb = other.compute_aabb(&pos_planet_other).loosened(prediction);
     let mut old_manifolds = std::mem::take(manifolds);
     planet.map_elements_in_local_sphere(&bounds, &aabb, |&coords, slot, index, triangle| {
         let tri_state = match workspace.state.entry((coords, index)) {
@@ -1059,13 +1040,7 @@ fn compute_manifolds<ManifoldData, ContactData>(
         // TODO: Nonconvex, postprocess contact `fid`s once parry's feature ID story is worked out
         if flipped {
             let _ = dispatcher.contact_manifold_convex_convex(
-                &pos12.inverse(),
-                other,
-                triangle,
-                None,
-                None,
-                prediction,
-                manifold,
+                pos12, other, triangle, None, None, prediction, manifold,
             );
         } else {
             let _ = dispatcher.contact_manifold_convex_convex(
@@ -1101,10 +1076,8 @@ struct TriangleState {
     phase: bool,
 }
 
-#[allow(clippy::too_many_arguments)] // that's just what it takes
 fn compute_manifolds_vs_composite<ManifoldData, ContactData>(
     pos12: &Pose,
-    pos21: &Pose,
     planet: &Planet,
     other: &dyn CompositeShape,
     prediction: Real,
@@ -1127,15 +1100,25 @@ fn compute_manifolds_vs_composite<ManifoldData, ContactData>(
 
     let bvh = other.bvh();
 
+    let (pos_planet_other, pos_other_planet) = if flipped {
+        (pos12.inverse(), *pos12)
+    } else {
+        (*pos12, pos12.inverse())
+    };
     let bounds = bvh
         .root_aabb()
         .bounding_sphere()
-        .transform_by(pos12)
+        .transform_by(&pos_planet_other)
         .loosened(prediction);
-    let aabb = bvh.root_aabb().transform_by(pos12).loosened(prediction);
+    let aabb = bvh
+        .root_aabb()
+        .transform_by(&pos_planet_other)
+        .loosened(prediction);
     let mut old_manifolds = std::mem::take(manifolds);
     planet.map_elements_in_local_sphere(&bounds, &aabb, |&coords, slot, index, triangle| {
-        let tri_aabb = triangle.compute_aabb(pos21).loosened(prediction);
+        let tri_aabb = triangle
+            .compute_aabb(&pos_other_planet)
+            .loosened(prediction);
 
         for composite_subshape in bvh.intersect_aabb(&tri_aabb) {
             other.map_part_at(
@@ -1190,7 +1173,7 @@ fn compute_manifolds_vs_composite<ManifoldData, ContactData>(
 
                     if flipped {
                         let _ = dispatcher.contact_manifold_convex_convex(
-                            &composite_part_pos.inv_mul(pos21),
+                            &composite_part_pos.inv_mul(pos12),
                             composite_part_shape,
                             triangle,
                             normal_constraints,
