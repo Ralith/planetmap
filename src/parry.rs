@@ -21,9 +21,7 @@ use parry3d_f64::{
         RayIntersection, ShapeCastHit, ShapeCastOptions, ShapeDistance, ShapeIntersection,
         TypedWorkspaceData, Unsupported, WorkspaceData,
     },
-    shape::{
-        CompositeShape, FeatureId, HalfSpace, Shape, ShapeType, SubShapeId, Triangle, TypedShape,
-    },
+    shape::{CompositeShape, FeatureId, Shape, ShapeType, SubShapeId, Triangle, TypedShape},
     utils::PoseOpt,
 };
 
@@ -349,15 +347,16 @@ fn raycast_quad_edges(ray: &Ray, [a, b, c, d]: &[Vector; 4], max_toi: f64) -> Op
 
     let mut closest = None;
     for (edge, [v1, v2]) in edges {
-        // Construct inward-facing edge planes
-        let plane = HalfSpace {
-            normal: v1.cross(v2).normalize(),
-        };
+        // Inward-facing edge plane through the origin (scale-invariant, no normalization needed)
+        let normal = v1.cross(v2);
+        let denom = normal.dot(ray.dir);
         // Eliminate planes behind the ray
-        if plane.normal.dot(ray.dir) >= 0.0 {
+        if denom >= 0.0 {
             continue;
         }
-        if let Some(hit) = plane.cast_local_ray(ray, max_toi, true) {
+        let num = normal.dot(ray.origin);
+        let hit = if num <= 0.0 { 0.0 } else { -num / denom };
+        if hit <= max_toi {
             closest = Some(match closest {
                 None => (edge, hit),
                 Some((_, toi)) if hit < toi => (edge, hit),
