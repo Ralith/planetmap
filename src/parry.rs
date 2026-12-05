@@ -285,6 +285,30 @@ impl RayCast for Planet {
                 return None;
             }
             let (slot, data) = self.get_chunk(&chunk);
+            // Skip walking quads in this chunk if the ray segment stays strictly above the chunk's
+            // maximum radius.
+            let chunk_corners = [data.patch.a, data.patch.b, data.patch.c, data.patch.d];
+            let chunk_exit = raycast_quad_edges(&ray, &chunk_corners, remaining_toi);
+            let seg_end = chunk_exit.map_or(remaining_toi, |(_, toi)| toi);
+            let dir_len_sq = ray.dir.length_squared();
+            let t_closest = if dir_len_sq > 0.0 {
+                (-ray.origin.dot(ray.dir) / dir_len_sq).clamp(0.0, seg_end)
+            } else {
+                0.0
+            };
+            let min_r_sq = (ray.origin + ray.dir * t_closest).length_squared();
+            let chunk_max_r = self.radius + f64::from(data.max);
+            if min_r_sq > chunk_max_r * chunk_max_r {
+                match chunk_exit {
+                    None => return None,
+                    Some((edge, toi)) => {
+                        chunk = chunk.neighbors(self.terrain.face_resolution())[edge];
+                        ray.origin += ray.dir * toi;
+                        elapsed_toi += toi;
+                        continue;
+                    }
+                }
+            }
             // FIXME: Rays can sometimes slip between bounding planes and the outer edge of a
             // quad. To avoid this, we should extend the quad to form a narrow skirt around the
             // chunk, or check neighboring chunks when very close to a boundary.
