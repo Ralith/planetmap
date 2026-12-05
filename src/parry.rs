@@ -203,35 +203,50 @@ impl RayCast for Planet {
         let mut chunk = Coords::from_vector(self.terrain.face_resolution(), &na3f32(ray.origin));
         let mut patch = Patch::new(&chunk, self.terrain.face_resolution());
         let mut ray = *ray;
+        let mut elapsed_toi = 0.0;
 
         // Walk along the ray until we hit something
         let cache = &mut *self.cache.lock().unwrap();
         loop {
+            let remaining_toi = max_toi - elapsed_toi;
+            if remaining_toi < 0.0 {
+                return None;
+            }
             let (slot, data) = cache.get(self, &chunk);
             // FIXME: Rays can sometimes slip between bounding planes and the outer edge of a
             // quad. To avoid this, we should extend the quad to form a narrow skirt around the
             // chunk, or check neighboring chunks when very close to a boundary.
 
             let mut maybe_hit = None;
-            let edge = walk_patch(self.chunk_resolution - 1, &patch, &ray, max_toi, |quad| {
-                let tris = quad
-                    .displace(self.radius, self.chunk_resolution, &data.samples)
-                    .triangles();
-                let Some((tri, mut hit)) = tris
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, t)| {
-                        Some((i, t.cast_local_ray_and_get_normal(&ray, max_toi, solid)?))
-                    })
-                    .min_by(|a, b| a.1.time_of_impact.total_cmp(&b.1.time_of_impact))
-                else {
-                    return true;
-                };
-                let index = (quad.index(self.chunk_resolution) << 1) | tri as u32;
-                hit.subshape = self.subshape_id(slot, index);
-                maybe_hit = Some(hit);
-                false
-            });
+            let edge = walk_patch(
+                self.chunk_resolution - 1,
+                &patch,
+                &ray,
+                remaining_toi,
+                |quad| {
+                    let tris = quad
+                        .displace(self.radius, self.chunk_resolution, &data.samples)
+                        .triangles();
+                    let Some((tri, mut hit)) = tris
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            Some((
+                                i,
+                                t.cast_local_ray_and_get_normal(&ray, remaining_toi, solid)?,
+                            ))
+                        })
+                        .min_by(|a, b| a.1.time_of_impact.total_cmp(&b.1.time_of_impact))
+                    else {
+                        return true;
+                    };
+                    let index = (quad.index(self.chunk_resolution) << 1) | tri as u32;
+                    hit.time_of_impact += elapsed_toi;
+                    hit.subshape = self.subshape_id(slot, index);
+                    maybe_hit = Some(hit);
+                    false
+                },
+            );
 
             if let Some(hit) = maybe_hit {
                 return Some(hit);
@@ -243,6 +258,7 @@ impl RayCast for Planet {
                     chunk = chunk.neighbors(self.terrain.face_resolution())[edge];
                     patch = Patch::new(&chunk, self.terrain.face_resolution());
                     ray.origin += ray.dir * toi;
+                    elapsed_toi += toi;
                 }
             }
         }
@@ -1661,16 +1677,23 @@ mod tests {
             32,
             PLANET_RADIUS,
         );
-        planet
-            .cast_local_ray_and_get_normal(
-                &Ray {
-                    origin: Vector::new(1.0, 1.0, PLANET_RADIUS + DISTANCE),
-                    dir: Vector::new(1.5, 1.5, -1.0).normalize(),
-                },
-                1e5,
-                true,
-            )
+        let ray = Ray {
+            origin: Vector::new(1.0, 1.0, PLANET_RADIUS + DISTANCE),
+            dir: Vector::new(1.5, 1.6, -0.3).normalize(),
+        };
+        let hit = planet
+            .cast_local_ray_and_get_normal(&ray, 1e5, true)
             .expect("hit not found");
+        // Verify time_of_impact is measured from the original ray origin even after crossing
+        // chunk boundaries: the hit point must lie on the sphere of radius PLANET_RADIUS.
+        assert!(hit.time_of_impact > 5000.0);
+        let hit_point = ray.point_at(hit.time_of_impact);
+        assert_relative_eq!(hit_point.length(), PLANET_RADIUS, epsilon = 1.0);
+
+        // Casting with a max_toi shorter than the multi-chunk hit distance must return None.
+        assert!(planet
+            .cast_local_ray_and_get_normal(&ray, hit.time_of_impact - 10.0, true)
+            .is_none());
     }
 
     #[test]
