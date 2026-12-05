@@ -95,6 +95,8 @@ impl Terrain for FlatTerrain {
 pub struct Planet {
     terrain: Arc<dyn Terrain>,
     radius: f64,
+    min_radius: f64,
+    max_radius: f64,
     chunk_resolution: u32,
     // Future work: could preallocate an arena for height samples
     cache: Mutex<Cache>,
@@ -109,6 +111,8 @@ impl Planet {
     pub fn new(terrain: Arc<dyn Terrain>, cache_size: u32, radius: f64) -> Self {
         Self {
             chunk_resolution: terrain.chunk_resolution(),
+            min_radius: radius + terrain.min_height() as f64,
+            max_radius: radius + terrain.max_height() as f64,
             terrain,
             radius,
             cache: Mutex::new(Cache::new(cache_size)),
@@ -116,10 +120,10 @@ impl Planet {
     }
 
     fn max_radius(&self) -> f64 {
-        self.radius + self.terrain.max_height() as f64
+        self.max_radius
     }
     fn min_radius(&self) -> f64 {
-        self.radius + self.terrain.min_height() as f64
+        self.min_radius
     }
 
     fn sample(&self, coords: &Coords) -> Box<[f32]> {
@@ -154,6 +158,11 @@ impl Planet {
     ) {
         let dir = bounds.center();
         let distance = dir.length();
+        if self.max_radius() + bounds.radius() < distance
+            || self.min_radius() - bounds.radius() > distance
+        {
+            return;
+        }
         let face_res = self.terrain.face_resolution();
         let cache = &mut *self.cache.lock().unwrap();
         let mut visit_chunk = |chunk_coords: Coords| -> bool {
