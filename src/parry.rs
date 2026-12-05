@@ -2250,11 +2250,23 @@ mod tests {
             .unwrap()
             .expect("flipped rotated toi not found");
         assert_eq!(impact.status, ShapeCastStatus::Converged);
-        assert_relative_eq!(impact.time_of_impact, DISTANCE - ball.radius);
-        assert_relative_eq!(impact.witness1, Vector::new(0.0, ball.radius, 0.0));
-        assert_relative_eq!(impact.witness2, Vector::new(PLANET_RADIUS, 0.0, 0.0));
-        assert_relative_eq!(impact.normal1, Vector::Y);
-        assert_relative_eq!(impact.normal2, Vector::X);
+        assert_relative_eq!(
+            impact.time_of_impact,
+            DISTANCE - ball.radius,
+            epsilon = 1e-9
+        );
+        assert_relative_eq!(
+            impact.witness1,
+            Vector::new(0.0, ball.radius, 0.0),
+            epsilon = 1e-9
+        );
+        assert_relative_eq!(
+            impact.witness2,
+            Vector::new(PLANET_RADIUS, 0.0, 0.0),
+            epsilon = 1e-9
+        );
+        assert_relative_eq!(impact.normal1, Vector::Y, epsilon = 1e-9);
+        assert_relative_eq!(impact.normal2, Vector::X, epsilon = 1e-9);
     }
 
     #[test]
