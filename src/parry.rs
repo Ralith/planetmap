@@ -134,6 +134,37 @@ impl Planet {
         samples
     }
 
+    fn get_chunk(&self, coords: &Coords) -> (u32, Arc<ChunkData>) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(&slot) = cache.index.get(coords) {
+                return (slot, cache.slots.get_mut(slot).clone());
+            }
+        }
+        let data = Arc::new(ChunkData::new(*coords, self.sample(coords)));
+        let cache = &mut *self.cache.lock().unwrap();
+        match cache.index.entry(*coords) {
+            hash_map::Entry::Occupied(e) => {
+                let slot = *e.get();
+                (slot, cache.slots.get_mut(slot).clone())
+            }
+            hash_map::Entry::Vacant(e) => {
+                let old = if cache.slots.len() == cache.slots.capacity() {
+                    let lru = cache.slots.lru().unwrap();
+                    Some(cache.slots.remove(lru).coords)
+                } else {
+                    None
+                };
+                let slot = cache.slots.insert(data.clone());
+                e.insert(slot);
+                if let Some(old) = old {
+                    cache.index.remove(&old);
+                }
+                (slot, data)
+            }
+        }
+    }
+
     /// Number of triangles in a single chunk, i.e. the stride between chunk slots in
     /// [`Self::subshape_id`].
     fn triangles_per_chunk(&self) -> u32 {
@@ -164,9 +195,8 @@ impl Planet {
             return;
         }
         let face_res = self.terrain.face_resolution();
-        let cache = &mut *self.cache.lock().unwrap();
         let mut visit_chunk = |chunk_coords: Coords| -> bool {
-            let (slot, data) = cache.get(self, &chunk_coords);
+            let (slot, data) = self.get_chunk(&chunk_coords);
             if self.radius + data.max as f64 + bounds.radius() < distance
                 || self.radius + data.min as f64 - bounds.radius() > distance
             {
@@ -234,13 +264,12 @@ impl RayCast for Planet {
         let mut elapsed_toi = 0.0;
 
         // Walk along the ray until we hit something
-        let cache = &mut *self.cache.lock().unwrap();
         loop {
             let remaining_toi = max_toi - elapsed_toi;
             if remaining_toi < 0.0 {
                 return None;
             }
-            let (slot, data) = cache.get(self, &chunk);
+            let (slot, data) = self.get_chunk(&chunk);
             // FIXME: Rays can sometimes slip between bounding planes and the outer edge of a
             // quad. To avoid this, we should extend the quad to form a narrow skirt around the
             // chunk, or check neighboring chunks when very close to a boundary.
@@ -338,8 +367,7 @@ impl PointQuery for Planet {
         // than the closest triangle found so far, regardless of height
         let coords = Coords::from_vector(self.terrain.face_resolution(), &na3f32(pt));
         let distance2 = |x: Vector| x.distance_squared(pt);
-        let cache = &mut *self.cache.lock().unwrap();
-        let (slot, data) = cache.get(self, &coords);
+        let (slot, data) = self.get_chunk(&coords);
         let patch = Patch::new(&coords, self.terrain.face_resolution());
         let (idx, (mut nearest, feature)) = patch
             .triangles(self.radius, self.chunk_resolution, &data.samples)
@@ -398,7 +426,7 @@ impl Shape for Planet {
 
 #[derive(Clone)]
 struct Cache {
-    slots: LruSlab<ChunkData>,
+    slots: LruSlab<Arc<ChunkData>>,
     index: HashMap<Coords, u32>,
 }
 
@@ -408,29 +436,6 @@ impl Cache {
             slots: LruSlab::with_capacity(capacity),
             index: HashMap::with_capacity(capacity as usize),
         }
-    }
-
-    pub fn get(&mut self, planet: &Planet, coords: &Coords) -> (u32, &ChunkData) {
-        let (slot, old) = match self.index.entry(*coords) {
-            hash_map::Entry::Occupied(e) => (*e.get(), None),
-            hash_map::Entry::Vacant(e) => {
-                let old = if self.slots.len() == self.slots.capacity() {
-                    let lru = self.slots.lru().unwrap();
-                    Some(self.slots.remove(lru).coords)
-                } else {
-                    None
-                };
-                let slot = self
-                    .slots
-                    .insert(ChunkData::new(*coords, planet.sample(coords)));
-                e.insert(slot);
-                (slot, old)
-            }
-        };
-        if let Some(old) = old {
-            self.index.remove(&old);
-        }
-        (slot, self.slots.get_mut(slot))
     }
 }
 
