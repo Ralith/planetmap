@@ -227,8 +227,7 @@ impl RayCast for Planet {
                 else {
                     return true;
                 };
-                let quad_index = quad.position.y * self.chunk_resolution + quad.position.x;
-                let index = (quad_index << 1) | tri as u32;
+                let index = (quad.index(self.chunk_resolution) << 1) | tri as u32;
                 hit.subshape = self.subshape_id(slot, index);
                 maybe_hit = Some(hit);
                 false
@@ -1132,7 +1131,7 @@ impl Quad {
     }
 
     fn index(&self, chunk_resolution: u32) -> u32 {
-        self.position.y * chunk_resolution + self.position.x
+        self.position.y * (chunk_resolution - 1) + self.position.x
     }
 
     fn displace(&self, radius: f64, chunk_resolution: u32, chunk_samples: &[f32]) -> DisplacedQuad {
@@ -1460,6 +1459,24 @@ mod tests {
         assert_eq!(planet.subshape_id(1, 0) - planet.subshape_id(0, 0), stride);
         // The last triangle of one chunk must not alias the first triangle of the next.
         assert!(planet.subshape_id(0, stride - 1) < planet.subshape_id(1, 0));
+
+        let coords = Coords {
+            x: 0,
+            y: 0,
+            face: Face::Pz,
+        };
+        let samples = planet.sample(&coords);
+        let patch = Patch::new(&coords, planet.terrain.face_resolution());
+        let mut seen = vec![false; stride as usize];
+        for (idx, _) in patch.triangles(planet.radius, planet.chunk_resolution, &samples) {
+            assert!(
+                idx < stride,
+                "triangle index {idx} exceeds triangles_per_chunk {stride}"
+            );
+            assert!(!seen[idx as usize], "duplicate triangle index {idx}");
+            seen[idx as usize] = true;
+        }
+        assert!(seen.into_iter().all(|x| x));
     }
 
     #[test]
