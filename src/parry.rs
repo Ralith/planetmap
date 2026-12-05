@@ -807,7 +807,13 @@ fn compute_manifolds<ManifoldData, ContactData>(
             hash_map::Entry::Occupied(e) => {
                 let tri_state = e.into_mut();
 
-                let manifold = old_manifolds[tri_state.manifold_index].take();
+                let mut manifold = old_manifolds[tri_state.manifold_index].take();
+                let subshape = planet.subshape_id(slot, index);
+                if flipped {
+                    manifold.subshape2 = subshape;
+                } else {
+                    manifold.subshape1 = subshape;
+                }
                 tri_state.manifold_index = manifolds.len();
                 tri_state.phase = phase;
                 manifolds.push(manifold);
@@ -937,7 +943,13 @@ fn compute_manifolds_vs_composite<ManifoldData, ContactData>(
                         hash_map::Entry::Occupied(e) => {
                             let tri_state = e.into_mut();
 
-                            let manifold = old_manifolds[tri_state.manifold_index].take();
+                            let mut manifold = old_manifolds[tri_state.manifold_index].take();
+                            let subshape = planet.subshape_id(slot, index);
+                            if flipped {
+                                manifold.subshape2 = subshape;
+                            } else {
+                                manifold.subshape1 = subshape;
+                            }
                             tri_state.manifold_index = manifolds.len();
                             tri_state.phase = phase;
                             manifolds.push(manifold);
@@ -1600,6 +1612,48 @@ mod tests {
             .expect("hit not found");
         assert_eq!(hit.subshape, proj.subshape);
         assert!(hit.subshape < planet.triangles_per_chunk() * 32);
+    }
+
+    #[test]
+    fn persistent_manifold_refreshes_subshape_after_eviction() {
+        const PLANET_RADIUS: f64 = 6371e3;
+        let planet = Planet::new(
+            Arc::new(FlatTerrain::new(2u32.pow(12), 17)),
+            2,
+            PLANET_RADIUS,
+        );
+        let ball = Ball { radius: 1.0 };
+        let pos = Pose::translation(PLANET_RADIUS + 0.1, 500.0, 500.0);
+        let mut manifolds = Vec::<ContactManifold<(), ()>>::new();
+        let mut workspace = None;
+
+        PlanetDispatcher
+            .contact_manifolds(&pos, &planet, &ball, 0.0, &mut manifolds, &mut workspace)
+            .unwrap();
+        let old_slot = manifolds
+            .iter()
+            .find(|m| !m.contacts().is_empty())
+            .expect("expected initial contact")
+            .subshape1
+            / planet.triangles_per_chunk();
+
+        // Evict the chunk and occupy its old slot so reloading moves it to the other slot.
+        let _ = planet.project_local_point(Vector::new(-PLANET_RADIUS, 0.0, 0.0), false);
+        let _ = planet.project_local_point(Vector::new(0.0, PLANET_RADIUS, 0.0), false);
+
+        PlanetDispatcher
+            .contact_manifolds(&pos, &planet, &ball, 0.0, &mut manifolds, &mut workspace)
+            .unwrap();
+        let refreshed = manifolds
+            .iter()
+            .find(|m| !m.contacts().is_empty())
+            .expect("expected persistent contact");
+        let new_slot = refreshed.subshape1 / planet.triangles_per_chunk();
+
+        let (proj, _) = planet.project_local_point_and_get_feature(pos.translation);
+        let expected_slot = proj.subshape / planet.triangles_per_chunk();
+        assert_ne!(old_slot, expected_slot, "chunk should have moved slots");
+        assert_eq!(new_slot, expected_slot);
     }
 
     #[test]
