@@ -1072,27 +1072,38 @@ impl Patch {
         y0 * (1.0 - p.y) + y1 * p.y
     }
 
-    /// Map a direction in sphere space to a point in patch space
+    /// Map a direction in sphere space to an unclamped point in patch space, returning `None` if
+    /// `dir` is coplanar with the patch or points into the opposite hemisphere (`t <= 0`).
     #[inline(always)]
-    fn project(&self, dir: &Vector) -> Vec2 {
+    fn try_project_unclamped(&self, dir: &Vector) -> Option<Vec2> {
         // Project onto each triangle, then select the in-bounds result
         #[inline(always)]
-        fn project(p: Vector, x: Vector, y: Vector, dir: Vector) -> Vec2 {
+        fn project(p: Vector, x: Vector, y: Vector, dir: Vector) -> Option<Vec2> {
             // t * dir = p + u * x + v * y
             // -p = x * u + y * v - t * dir
             //    = [x y dir] [u v -t]^T
             // [u v -t]^T = [x y dir]^-1 . -p
             let m = Matrix::from_cols(x, y, dir);
-            -(m.try_inverse().unwrap() * p).truncate()
+            let inv = m.try_inverse()?;
+            let sol = -(inv * p);
+            // `sol.z` is `-t`, so `t > 0` iff `sol.z < 0`.
+            (sol.z < 0.0).then(|| sol.truncate())
         }
 
-        let left = project(self.a, self.d - self.c, self.c - self.a, *dir);
-        let result = if left.x <= left.y {
-            left
+        let left = project(self.a, self.d - self.c, self.c - self.a, *dir)?;
+        if left.x <= left.y {
+            Some(left)
         } else {
             project(self.a, self.b - self.a, self.d - self.b, *dir)
-        };
-        result.clamp(Vec2::ZERO, Vec2::ONE)
+        }
+    }
+
+    /// Map a direction in sphere space to a point in patch space
+    #[inline(always)]
+    fn project(&self, dir: &Vector) -> Vec2 {
+        self.try_project_unclamped(dir)
+            .unwrap_or(Vec2::ZERO)
+            .clamp(Vec2::ZERO, Vec2::ONE)
     }
 
     fn quads(&self, chunk_resolution: u32) -> impl Iterator<Item = Quad> + '_ {
@@ -1117,22 +1128,36 @@ impl Patch {
         aabb: &Aabb,
         chunk_resolution: u32,
     ) -> Option<impl Iterator<Item = Quad> + 'a> {
-        let verts = aabb.vertices();
-        let v0 = self.project(&verts[0]);
-        let (lower, upper) = verts[1..]
-            .iter()
-            .map(|v| self.project(v))
-            .fold((v0, v0), |(lower, upper), p| (lower.min(p), upper.max(p)));
-        // Components are clamped to [0, 1], so any component equals 1 iff the largest does, and
-        // likewise for 0.
-        if lower.max_element() == 1.0 || upper.min_element() == 0.0 {
-            return None;
-        }
         let quad_resolution = chunk_resolution - 1;
-        let discretize = |x: f64| ((x * quad_resolution as f64) as u32).min(quad_resolution - 1);
-        // FIXME: wrong units! Reuse bounding
-        let lower = UVec2::new(discretize(lower.x), discretize(lower.y));
-        let upper = UVec2::new(discretize(upper.x), discretize(upper.y));
+        let verts = aabb.vertices();
+        let mut lower = Vec2::splat(f64::INFINITY);
+        let mut upper = Vec2::splat(f64::NEG_INFINITY);
+        let mut all_valid = true;
+        for v in &verts {
+            if let Some(p) = self.try_project_unclamped(v) {
+                lower = lower.min(p);
+                upper = upper.max(p);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        let (lower, upper) = if all_valid {
+            if lower.x > 1.0 || lower.y > 1.0 || upper.x < 0.0 || upper.y < 0.0 {
+                return None;
+            }
+            let discretize = |x: f64| {
+                ((x.clamp(0.0, 1.0) * quad_resolution as f64) as u32).min(quad_resolution - 1)
+            };
+            (
+                UVec2::new(discretize(lower.x), discretize(lower.y)),
+                UVec2::new(discretize(upper.x), discretize(upper.y)),
+            )
+        } else {
+            // At least one AABB corner is coplanar with or behind the patch; fall back to the full
+            // chunk conservatively.
+            (UVec2::ZERO, UVec2::splat(quad_resolution - 1))
+        };
         Some((lower.y..=upper.y).flat_map(move |y| {
             (lower.x..=upper.x).map(move |x| Quad::new(self, quad_resolution, UVec2::new(x, y)))
         }))
@@ -1970,6 +1995,28 @@ mod tests {
             Vec2::new(0.1, 0.9)
         );
         assert_abs_diff_eq!(patch.get(&Vec2::new(0.1, 0.9)), Vector::new(1.0, 1.1, 1.1));
+    }
+
+    #[test]
+    fn patch_quads_within_edge_cases() {
+        let patch = Patch {
+            a: [0.0, 0.0, 1.0].into(),
+            b: [1.0, 0.0, 1.0].into(),
+            c: [0.0, 1.0, 1.0].into(),
+            d: [1.0, 1.0, 1.0].into(),
+        };
+
+        // Zero-thickness AABB lying directly on the x == 1.0 boundary must not be culled.
+        let boundary = Aabb::new(Vector::new(1.0, 0.2, 1.0), Vector::new(1.0, 0.8, 1.0));
+        assert!(patch.quads_within(&boundary, 5).count() > 0);
+
+        // AABB with vertices coplanar with the patch (z == 0) or behind the origin (z < 0) must
+        // not panic and should fall back to all quads.
+        let coplanar = Aabb::new(Vector::new(0.0, 0.0, 0.0), Vector::new(1.0, 1.0, 1.0));
+        assert_eq!(patch.quads_within(&coplanar, 5).count(), 16);
+
+        let behind = Aabb::new(Vector::new(0.0, 0.0, -1.0), Vector::new(1.0, 1.0, 1.0));
+        assert_eq!(patch.quads_within(&behind, 5).count(), 16);
     }
 
     #[test]
