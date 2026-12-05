@@ -933,7 +933,8 @@ fn compute_toi(
 ) -> Option<ShapeCastHit> {
     // TODO after https://github.com/dimforge/parry/issues/8
     let dispatcher = DefaultQueryDispatcher;
-    // TODO: Raycast vs. minkowski sum of chunk bounds and bounding sphere?
+    // TODO: Walk chunks front-to-back along the swept corridor instead of querying
+    // `initial_aabb.bounding_sphere()` in arbitrary order.
     let (pos_planet_other, vel_in_planet) = if flipped {
         let pos_planet_other = pos12.inverse();
         (pos_planet_other, -(pos_planet_other.rotation * vel12))
@@ -941,20 +942,25 @@ fn compute_toi(
         (*pos12, vel12)
     };
     let start_aabb = other.compute_aabb(&pos_planet_other);
+    let half_extents = start_aabb.half_extents();
+    let sweep_ray = Ray::new(start_aabb.center(), vel_in_planet);
     let initial_aabb = {
         let end = start_aabb.transform_by(&Pose::from_translation(
             options.max_time_of_impact * vel_in_planet,
         ));
         start_aabb.merged(&end)
     };
-    let mut swept_aabb = initial_aabb;
     let mut options = options;
     let mut closest = None::<ShapeCastHit>;
     planet.map_elements_in_local_sphere(
         &initial_aabb.bounding_sphere(),
         &initial_aabb,
         |_, slot, index, triangle| {
-            if !triangle_intersects_aabb(triangle, &swept_aabb) {
+            // Raycast against the Minkowski sum of the triangle's AABB and `other`'s AABB to cull
+            // off-corridor triangles and triangles beyond the tightened `max_time_of_impact`.
+            let mins = triangle.a.min(triangle.b).min(triangle.c) - half_extents;
+            let maxs = triangle.a.max(triangle.b).max(triangle.c) + half_extents;
+            if !Aabb::new(mins, maxs).intersects_local_ray(&sweep_ray, options.max_time_of_impact) {
                 return true;
             }
             let impact = if flipped {
@@ -971,10 +977,6 @@ fn compute_toi(
                 }
                 if closest.is_none_or(|x| impact.time_of_impact < x.time_of_impact) {
                     options.max_time_of_impact = impact.time_of_impact;
-                    let end = start_aabb.transform_by(&Pose::from_translation(
-                        options.max_time_of_impact * vel_in_planet,
-                    ));
-                    swept_aabb = start_aabb.merged(&end);
                     closest = Some(impact);
                     if impact.time_of_impact == 0.0 {
                         return false;
@@ -1000,7 +1002,6 @@ fn compute_nonlinear_toi(
 ) -> Option<ShapeCastHit> {
     // TODO after https://github.com/dimforge/parry/issues/8
     let dispatcher = DefaultQueryDispatcher;
-    // TODO: Select chunks/triangles more conservatively, as discussed in compute_toi
     let start_pos = motion_planet.position_at_time(start_time).inverse()
         * motion_other.position_at_time(start_time);
     let pure_translation =
@@ -1039,6 +1040,18 @@ fn compute_nonlinear_toi(
             }
         }
     };
+    // When the planet isn't rotating, `other`'s bounding box / bounding sphere sweeps linearly in
+    // planet-local space, so we can cull off-corridor triangles with a Minkowski-sum ray slab test.
+    let linear_sweep = (motion_planet.angvel == Vector::ZERO).then(|| {
+        let vel_rel =
+            motion_planet.start.rotation.inverse() * (motion_other.linvel - motion_planet.linvel);
+        if let Some(start) = start_aabb {
+            (Ray::new(start.center(), vel_rel), start.half_extents())
+        } else {
+            let (r, c_start) = rot_bounds.unwrap();
+            (Ray::new(c_start, vel_rel), Vector::splat(r))
+        }
+    });
     let initial_aabb = compute_swept_aabb(end_time);
     let mut swept_aabb = initial_aabb;
     let mut end_time = end_time;
@@ -1047,7 +1060,13 @@ fn compute_nonlinear_toi(
         &initial_aabb.bounding_sphere(),
         &initial_aabb,
         |_, slot, index, triangle| {
-            if !triangle_intersects_aabb(triangle, &swept_aabb) {
+            if let Some((sweep_ray, half_extents)) = linear_sweep {
+                let mins = triangle.a.min(triangle.b).min(triangle.c) - half_extents;
+                let maxs = triangle.a.max(triangle.b).max(triangle.c) + half_extents;
+                if !Aabb::new(mins, maxs).intersects_local_ray(&sweep_ray, end_time - start_time) {
+                    return true;
+                }
+            } else if !triangle_intersects_aabb(triangle, &swept_aabb) {
                 return true;
             }
             let impact = if flipped {
