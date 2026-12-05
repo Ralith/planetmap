@@ -5,6 +5,7 @@
 //! `PlanetDispatcher.chain(DefaultQueryDispatcher)`.
 
 use std::sync::{Arc, Mutex};
+use std::{alloc, ptr};
 
 use glam::UVec2;
 use hashbrown::hash_map;
@@ -124,16 +125,13 @@ impl Planet {
         self.min_radius
     }
 
-    fn sample_into(&self, coords: &Coords, mut samples: Box<[f32]>) -> Box<[f32]> {
-        self.terrain.sample(coords, &mut samples[..]);
-        samples
-    }
-
     #[cfg(test)]
     fn sample(&self, coords: &Coords) -> Box<[f32]> {
-        let samples = vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
-            .into_boxed_slice();
-        self.sample_into(coords, samples)
+        let mut samples =
+            vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
+                .into_boxed_slice();
+        self.terrain.sample(coords, &mut samples[..]);
+        samples
     }
 
     fn get_chunk(&self, coords: &Coords) -> (u32, Arc<ChunkData>) {
@@ -144,35 +142,28 @@ impl Planet {
             }
             cache.spare.take()
         };
-        let buf = recycled.unwrap_or_else(|| {
-            vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
-                .into_boxed_slice()
+        let mut data = recycled.unwrap_or_else(|| {
+            ChunkData::new_arc(self.chunk_resolution as usize * self.chunk_resolution as usize)
         });
-        let data = Arc::new(ChunkData::new(
-            *coords,
-            self.terrain.face_resolution(),
-            self.sample_into(coords, buf),
-        ));
+        Arc::get_mut(&mut data)
+            .expect("unique chunk buffer")
+            .populate(*coords, self.terrain.face_resolution(), &*self.terrain);
         let cache = &mut *self.cache.lock().unwrap();
         match cache.index.entry(*coords) {
             hash_map::Entry::Occupied(e) => {
                 let slot = *e.get();
-                if cache.spare.is_none() {
-                    if let Ok(unused) = Arc::try_unwrap(data) {
-                        cache.spare = Some(unused.samples);
-                    }
+                if cache.spare.is_none() && Arc::get_mut(&mut data).is_some() {
+                    cache.spare = Some(data);
                 }
                 (slot, cache.slots.get_mut(slot).clone())
             }
             hash_map::Entry::Vacant(e) => {
                 let old = if cache.slots.len() == cache.slots.capacity() {
                     let lru = cache.slots.lru().unwrap();
-                    let evicted = cache.slots.remove(lru);
-                    let old_coords = evicted.coords;
-                    if cache.spare.is_none() {
-                        if let Ok(evicted) = Arc::try_unwrap(evicted) {
-                            cache.spare = Some(evicted.samples);
-                        }
+                    let mut evicted = cache.slots.remove(lru);
+                    let old_coords = evicted.header.coords;
+                    if cache.spare.is_none() && Arc::get_mut(&mut evicted).is_some() {
+                        cache.spare = Some(evicted);
                     }
                     Some(old_coords)
                 } else {
@@ -220,17 +211,20 @@ impl Planet {
         let face_res = self.terrain.face_resolution();
         let mut visit_chunk = |chunk_coords: Coords| -> bool {
             let (slot, data) = self.get_chunk(&chunk_coords);
-            if self.radius + data.max as f64 + bounds.radius() < distance
-                || self.radius + data.min as f64 - bounds.radius() > distance
+            if self.radius + data.header.max as f64 + bounds.radius() < distance
+                || self.radius + data.header.min as f64 - bounds.radius() > distance
             {
                 // Short-circuit if `other` is way above or below this chunk
                 return true;
             }
-            let Some((lower, upper)) = data.patch.quad_range_within(aabb, self.chunk_resolution)
+            let Some((lower, upper)) = data
+                .header
+                .patch
+                .quad_range_within(aabb, self.chunk_resolution)
             else {
                 return true;
             };
-            data.patch.map_triangles_in_range(
+            data.header.patch.map_triangles_in_range(
                 lower,
                 upper,
                 self.radius,
@@ -308,7 +302,12 @@ impl RayCast for Planet {
             let (slot, data) = self.get_chunk(&chunk);
             // Skip walking quads in this chunk if the ray segment stays strictly above the chunk's
             // maximum radius.
-            let chunk_corners = [data.patch.a, data.patch.b, data.patch.c, data.patch.d];
+            let chunk_corners = [
+                data.header.patch.a,
+                data.header.patch.b,
+                data.header.patch.c,
+                data.header.patch.d,
+            ];
             let chunk_exit = raycast_quad_edges(&ray, &chunk_corners, remaining_toi);
             let seg_end = chunk_exit.map_or(remaining_toi, |(_, toi)| toi);
             let dir_len_sq = ray.dir.length_squared();
@@ -318,7 +317,7 @@ impl RayCast for Planet {
                 0.0
             };
             let min_r_sq = (ray.origin + ray.dir * t_closest).length_squared();
-            let chunk_max_r = self.radius + f64::from(data.max);
+            let chunk_max_r = self.radius + f64::from(data.header.max);
             if min_r_sq > chunk_max_r * chunk_max_r {
                 match chunk_exit {
                     None => return None,
@@ -337,7 +336,7 @@ impl RayCast for Planet {
             let mut maybe_hit = None;
             let edge = walk_patch(
                 self.chunk_resolution - 1,
-                &data.patch,
+                &data.header.patch,
                 &ray,
                 remaining_toi,
                 |quad| {
@@ -430,7 +429,7 @@ impl PointQuery for Planet {
         let (slot, data) = self.get_chunk(&coords);
         let quad_max = self.chunk_resolution - 2;
         let mut best: Option<(u32, PointProjection, FeatureId, f64)> = None;
-        data.patch.map_triangles_in_range(
+        data.header.patch.map_triangles_in_range(
             UVec2::ZERO,
             UVec2::splat(quad_max),
             self.radius,
@@ -497,7 +496,7 @@ impl Shape for Planet {
 struct Cache {
     slots: LruSlab<Arc<ChunkData>>,
     index: HashMap<Coords, u32>,
-    spare: Option<Box<[f32]>>,
+    spare: Option<Arc<ChunkData>>,
 }
 
 impl Clone for Cache {
@@ -520,18 +519,62 @@ impl Cache {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ChunkData {
-    samples: Box<[f32]>,
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+struct ChunkHeader {
     patch: Patch,
     coords: Coords,
     min: f32,
     max: f32,
 }
 
+#[derive(Debug)]
+#[repr(C)]
+struct ChunkData {
+    header: ChunkHeader,
+    samples: [f32],
+}
+
 impl ChunkData {
-    fn new(coords: Coords, face_resolution: u32, samples: Box<[f32]>) -> Self {
-        let mut iter = samples.iter().cloned();
+    fn new_arc(sample_count: usize) -> Arc<Self> {
+        let (layout, samples_offset) = alloc::Layout::new::<ChunkHeader>()
+            .extend(alloc::Layout::array::<f32>(sample_count).unwrap())
+            .unwrap();
+        let layout = layout.pad_to_align();
+        let boxed = unsafe {
+            let mem = alloc::alloc(layout);
+            if mem.is_null() {
+                alloc::handle_alloc_error(layout);
+            }
+            mem.cast::<ChunkHeader>().write(ChunkHeader {
+                patch: Patch {
+                    a: Vector::ZERO,
+                    b: Vector::ZERO,
+                    c: Vector::ZERO,
+                    d: Vector::ZERO,
+                },
+                coords: Coords {
+                    x: 0,
+                    y: 0,
+                    face: Face::Px,
+                },
+                min: 0.0,
+                max: 0.0,
+            });
+            mem.add(samples_offset)
+                .cast::<f32>()
+                .write_bytes(0, sample_count);
+            let ptr = ptr::slice_from_raw_parts_mut(mem, sample_count) as *mut Self;
+            let boxed = Box::from_raw(ptr);
+            debug_assert_eq!(alloc::Layout::for_value(&*boxed), layout);
+            boxed
+        };
+        Arc::from(boxed)
+    }
+
+    fn populate(&mut self, coords: Coords, face_resolution: u32, terrain: &dyn Terrain) {
+        terrain.sample(&coords, &mut self.samples);
+        let mut iter = self.samples.iter().copied();
         let first = iter.next().expect("empty sample array");
         let mut min = first;
         let mut max = first;
@@ -542,13 +585,12 @@ impl ChunkData {
                 max = sample;
             }
         }
-        Self {
-            samples,
+        self.header = ChunkHeader {
             patch: Patch::new(&coords, face_resolution),
             coords,
             min,
             max,
-        }
+        };
     }
 }
 
