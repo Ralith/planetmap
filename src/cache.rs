@@ -8,6 +8,7 @@ use crate::Chunk;
 
 struct Slot {
     chunk: Chunk,
+    bounds: SubdivisionBounds,
     /// Whether the slot is ready for reading
     ready: bool,
     /// Whether this chunk or its descendants are rendered in `in_frame`
@@ -128,6 +129,7 @@ impl Manager {
         }
         let slot = self.chunks.insert(Slot {
             chunk,
+            bounds: SubdivisionBounds::new(&chunk),
             ready: false,
             renderable: false,
             in_frame: 0,
@@ -197,18 +199,20 @@ impl Manager {
     ) {
         // If this chunk is already associated with a cache slot, preserve that slot; otherwise,
         // tell the caller we want it.
-        if let Some(idx) = chunk.slot {
+        let bounds = if let Some(idx) = chunk.slot {
             let slot = &mut self.chunks[idx as usize];
             slot.in_frame = self.frame;
             slot.renderable = chunk.renderable;
+            Some(slot.bounds)
         } else {
             transfers.push(chunk.chunk);
-        }
+            None
+        };
 
-        let subdivide = chunk.chunk.depth < self.config.max_depth
-            && viewpoints
-                .iter()
-                .any(|v| needs_subdivision(&chunk.chunk, v));
+        let subdivide = chunk.chunk.depth < self.config.max_depth && {
+            let bounds = bounds.unwrap_or_else(|| SubdivisionBounds::new(&chunk.chunk));
+            viewpoints.iter().any(|v| bounds.contains(v))
+        };
         if !subdivide {
             if chunk.renderable {
                 self.render
@@ -305,28 +309,47 @@ struct ChunkState {
     renderable: bool,
 }
 
-fn needs_subdivision(chunk: &Chunk, viewpoint: &na::Point3<f64>) -> bool {
-    // On a flat grid of squares of side L, a threshold of R = (sqrt(10) / 2) * L (i.e. R^2 = 2.5 *
-    // L^2, half-angle atan2(1, sqrt(10))) prevents LoD deltas > 1 across edges. On the warped
-    // cubemap sphere, we scale L by the local spherical area factor sqrt(J) so detail is uniform
-    // across the planet, multiplied by 1.30 (just above the ~1.282 analytical minimum required to
-    // keep LoD deltas <= 1 despite edge anisotropy and corner shear).
-    const SCALE_SQ: f64 = 1.30 * 1.30;
+#[derive(Copy, Clone)]
+struct SubdivisionBounds {
+    center: na::Vector3<f64>,
+    threshold_sq: f64,
+}
 
-    let edge_length = chunk.edge_length::<f64>();
-    let u = (f64::from(chunk.coords.x) + 0.5) * edge_length - 1.0;
-    let v = (f64::from(chunk.coords.y) + 0.5) * edge_length - 1.0;
-    let wu = crate::cubemap::warp(u);
-    let wv = crate::cubemap::warp(v);
-    let r2 = wu * wu + wv * wv + 1.0;
-    let r = r2.sqrt();
-    let center = chunk.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
-    if center.dot(&viewpoint.coords) < 0.0 {
-        return false;
+impl SubdivisionBounds {
+    fn new(chunk: &Chunk) -> Self {
+        // On a flat grid of squares of side L, a threshold of R = (sqrt(10) / 2) * L (i.e. R^2 = 2.5 *
+        // L^2, half-angle atan2(1, sqrt(10))) prevents LoD deltas > 1 across edges. On the warped
+        // cubemap sphere, we scale L by the local spherical area factor sqrt(J) so detail is uniform
+        // across the planet, multiplied by 1.30 (just above the ~1.282 analytical minimum required to
+        // keep LoD deltas <= 1 despite edge anisotropy and corner shear).
+        const SCALE_SQ: f64 = 1.30 * 1.30;
+
+        let edge_length = chunk.edge_length::<f64>();
+        let u = (f64::from(chunk.coords.x) + 0.5) * edge_length - 1.0;
+        let v = (f64::from(chunk.coords.y) + 0.5) * edge_length - 1.0;
+        let wu = crate::cubemap::warp(u);
+        let wv = crate::cubemap::warp(v);
+        let r2 = wu * wu + wv * wv + 1.0;
+        let r = r2.sqrt();
+        let center = chunk.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
+        let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
+        let threshold_sq = 2.5 * SCALE_SQ * edge_length * edge_length * jacobian;
+        Self {
+            center,
+            threshold_sq,
+        }
     }
-    let dist_sq = (center - viewpoint.coords).norm_squared();
-    let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
-    dist_sq <= 2.5 * SCALE_SQ * edge_length * edge_length * jacobian
+
+    #[inline]
+    fn contains(&self, viewpoint: &na::Point3<f64>) -> bool {
+        self.center.dot(&viewpoint.coords) >= 0.0
+            && (self.center - viewpoint.coords).norm_squared() <= self.threshold_sq
+    }
+}
+
+#[cfg(test)]
+fn needs_subdivision(chunk: &Chunk, viewpoint: &na::Point3<f64>) -> bool {
+    SubdivisionBounds::new(chunk).contains(viewpoint)
 }
 
 #[cfg(test)]
