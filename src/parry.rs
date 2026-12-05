@@ -518,7 +518,7 @@ impl QueryDispatcher for PlanetDispatcher {
                 start_time,
                 end_time,
                 stop_at_penetration,
-                false,
+                true,
             ));
         }
         Err(Unsupported)
@@ -1736,6 +1736,33 @@ mod tests {
             )
             .unwrap();
         assert!(toi.is_none());
+
+        // Flipped argument order (ball as g1, planet as g2) must preserve witness/normal/subshape order
+        let toi = PlanetDispatcher
+            .cast_shapes_nonlinear(
+                &NonlinearRigidMotion {
+                    start: Pose::translation(PLANET_RADIUS + ball.radius + 0.5, 0.0, 0.0),
+                    local_center: Vector::ZERO,
+                    linvel: -Vector::X,
+                    angvel: Vector::ZERO,
+                },
+                &ball,
+                &NonlinearRigidMotion::constant_position(Pose::identity()),
+                &planet,
+                0.0,
+                1.0,
+                true,
+            )
+            .unwrap()
+            .expect("no hit");
+        assert_eq!(toi.status, ShapeCastStatus::Converged);
+        assert_relative_eq!(toi.time_of_impact, 0.5);
+        assert_relative_eq!(toi.witness1, Vector::new(-ball.radius, 0.0, 0.0));
+        assert_relative_eq!(toi.witness2, Vector::new(PLANET_RADIUS, 0.0, 0.0));
+        assert_relative_eq!(toi.normal1, -Vector::X);
+        assert_relative_eq!(toi.normal2, Vector::X);
+        assert_eq!(toi.subshape1, 0);
+        assert!(toi.subshape2 < planet.triangles_per_chunk() * 32);
     }
 
     #[test]
