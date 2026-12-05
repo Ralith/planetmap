@@ -124,36 +124,57 @@ impl Planet {
         self.min_radius
     }
 
-    fn sample(&self, coords: &Coords) -> Box<[f32]> {
-        let mut samples =
-            vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
-                .into_boxed_slice();
+    fn sample_into(&self, coords: &Coords, mut samples: Box<[f32]>) -> Box<[f32]> {
         self.terrain.sample(coords, &mut samples[..]);
         samples
     }
 
+    #[cfg(test)]
+    fn sample(&self, coords: &Coords) -> Box<[f32]> {
+        let samples = vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
+            .into_boxed_slice();
+        self.sample_into(coords, samples)
+    }
+
     fn get_chunk(&self, coords: &Coords) -> (u32, Arc<ChunkData>) {
-        {
+        let recycled = {
             let mut cache = self.cache.lock().unwrap();
             if let Some(&slot) = cache.index.get(coords) {
                 return (slot, cache.slots.get_mut(slot).clone());
             }
-        }
+            cache.spare.take()
+        };
+        let buf = recycled.unwrap_or_else(|| {
+            vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
+                .into_boxed_slice()
+        });
         let data = Arc::new(ChunkData::new(
             *coords,
             self.terrain.face_resolution(),
-            self.sample(coords),
+            self.sample_into(coords, buf),
         ));
         let cache = &mut *self.cache.lock().unwrap();
         match cache.index.entry(*coords) {
             hash_map::Entry::Occupied(e) => {
                 let slot = *e.get();
+                if cache.spare.is_none() {
+                    if let Ok(unused) = Arc::try_unwrap(data) {
+                        cache.spare = Some(unused.samples);
+                    }
+                }
                 (slot, cache.slots.get_mut(slot).clone())
             }
             hash_map::Entry::Vacant(e) => {
                 let old = if cache.slots.len() == cache.slots.capacity() {
                     let lru = cache.slots.lru().unwrap();
-                    Some(cache.slots.remove(lru).coords)
+                    let evicted = cache.slots.remove(lru);
+                    let old_coords = evicted.coords;
+                    if cache.spare.is_none() {
+                        if let Ok(evicted) = Arc::try_unwrap(evicted) {
+                            cache.spare = Some(evicted.samples);
+                        }
+                    }
+                    Some(old_coords)
                 } else {
                     None
                 };
@@ -473,10 +494,20 @@ impl Shape for Planet {
     }
 }
 
-#[derive(Clone)]
 struct Cache {
     slots: LruSlab<Arc<ChunkData>>,
     index: HashMap<Coords, u32>,
+    spare: Option<Box<[f32]>>,
+}
+
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            index: self.index.clone(),
+            spare: None,
+        }
+    }
 }
 
 impl Cache {
@@ -484,6 +515,7 @@ impl Cache {
         Self {
             slots: LruSlab::with_capacity(capacity),
             index: HashMap::with_capacity(capacity as usize),
+            spare: None,
         }
     }
 }
