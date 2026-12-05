@@ -1757,11 +1757,7 @@ impl Planet {
 
         let mut grid_pns = [face; 2];
         for (slot, (v0, v1, edge)) in grid_pns.iter_mut().zip(edge_specs) {
-            let Some(v_opp) = self.intra_chunk_neighbor_opp(chunk, qx, qy, edge) else {
-                // Chunk-border edge: inter-chunk constraints are not yet computed, so leave this
-                // triangle unconstrained rather than clamping convex border rims.
-                return None;
-            };
+            let v_opp = self.neighbor_opp_vertex(chunk, qx, qy, edge, v0, v1);
             *slot = edge_pn(v0, v1, v_opp);
         }
 
@@ -1776,24 +1772,63 @@ impl Planet {
         })
     }
 
-    /// Return the opposite vertex of the adjacent triangle sharing `edge` of quad `(qx, qy)`
-    /// within the same chunk, or `None` if `edge` lies on the chunk boundary.
-    fn intra_chunk_neighbor_opp(
+    /// Return the opposite vertex of the adjacent triangle sharing `edge` of quad `(qx, qy)`,
+    /// crossing into the neighboring chunk (including across cubemap face boundaries) when `edge`
+    /// lies on the chunk border.
+    fn neighbor_opp_vertex(
         &self,
         chunk: &ChunkData,
         qx: u32,
         qy: u32,
         edge: Edge,
-    ) -> Option<Vector> {
+        v0: Vector,
+        v1: Vector,
+    ) -> Vector {
         let chunk_res = self.chunk_resolution;
         let quad_res = chunk_res - 1;
-        let (nx, ny, shared_on_neighbor) = match edge {
-            Edge::Nx => (qx.checked_sub(1)?, qy, Edge::Px),
-            Edge::Ny => (qx, qy.checked_sub(1)?, Edge::Py),
-            Edge::Px => ((qx + 1 < quad_res).then_some(qx + 1)?, qy, Edge::Nx),
-            Edge::Py => (qx, (qy + 1 < quad_res).then_some(qy + 1)?, Edge::Ny),
+        let intra = match edge {
+            Edge::Nx => qx.checked_sub(1).map(|nx| (nx, qy, Edge::Px)),
+            Edge::Ny => qy.checked_sub(1).map(|ny| (qx, ny, Edge::Py)),
+            Edge::Px => (qx + 1 < quad_res).then_some((qx + 1, qy, Edge::Nx)),
+            Edge::Py => (qy + 1 < quad_res).then_some((qx, qy + 1, Edge::Ny)),
         };
-        let n_flip = should_flip_quad(&chunk.samples, chunk_res, nx, ny);
+
+        let owned_neighbor;
+        let (nchunk, nx, ny, shared_on_neighbor): (&ChunkData, u32, u32, Edge) =
+            if let Some((nx, ny, shared)) = intra {
+                (chunk, nx, ny, shared)
+            } else {
+                let face_res = self.terrain.face_resolution();
+                let ncoords = chunk.header.coords.neighbors(face_res)[edge];
+                let (_, ndata) = self.get_chunk(&ncoords);
+                owned_neighbor = ndata;
+
+                // Project the shared edge's midpoint onto the neighbor patch to locate the
+                // matching border edge and quad regardless of face-boundary axis rotation.
+                let uv = owned_neighbor.header.patch.project(&(v0 + v1));
+                let quad_res_f = f64::from(quad_res);
+                let disc = |t: f64| ((t * quad_res_f) as u32).min(quad_res - 1);
+                let dists = [
+                    (uv.x, Edge::Nx),
+                    (uv.y, Edge::Ny),
+                    (1.0 - uv.x, Edge::Px),
+                    (1.0 - uv.y, Edge::Py),
+                ];
+                let shared = dists
+                    .into_iter()
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .unwrap()
+                    .1;
+                let (nx, ny) = match shared {
+                    Edge::Nx => (0, disc(uv.y)),
+                    Edge::Ny => (disc(uv.x), 0),
+                    Edge::Px => (quad_res - 1, disc(uv.y)),
+                    Edge::Py => (disc(uv.x), quad_res - 1),
+                };
+                (&owned_neighbor, nx, ny, shared)
+            };
+
+        let n_flip = should_flip_quad(&nchunk.samples, chunk_res, nx, ny);
         let (vx, vy) = match (shared_on_neighbor, n_flip) {
             (Edge::Ny, false) => (nx + 1, ny + 1),
             (Edge::Ny, true) => (nx, ny + 1),
@@ -1804,7 +1839,7 @@ impl Planet {
             (Edge::Px, false) => (nx, ny),
             (Edge::Px, true) => (nx, ny + 1),
         };
-        Some(displaced_vertex(chunk, self.radius, chunk_res, vx, vy))
+        displaced_vertex(nchunk, self.radius, chunk_res, vx, vy)
     }
 }
 
@@ -2207,7 +2242,7 @@ mod tests {
     }
 
     #[test]
-    fn no_ghost_normals_on_intra_chunk_seams() {
+    fn no_ghost_normals_on_seams() {
         const PLANET_RADIUS: f64 = 6371e3;
         let planet = Planet::new(
             Arc::new(FlatTerrain::new(2u32.pow(12), 17)),
@@ -2221,15 +2256,30 @@ mod tests {
         };
         let patch = Patch::new(&coords, 2u32.pow(12));
 
-        // Pick an interior quad edge (between quads (4, 4) and (5, 4)) and the diagonal seam
-        // inside quad (4, 4). Place a ball slightly past each seam so it penetrates the adjacent
-        // triangle's edge while resting on a flat surface.
+        // Pick an interior quad edge (between quads (4, 4) and (5, 4)), the diagonal seam inside
+        // quad (4, 4), a same-face chunk boundary (between chunks (2048, 2048) and (2049, 2048)),
+        // and a cross-face cubemap boundary (edge of Face::Pz meeting Face::Px).
         let edge_pt = patch.get(&Vec2::new(5.0 / 16.0, 4.5 / 16.0)).normalize() * PLANET_RADIUS;
         let diag_pt = patch.get(&Vec2::new(4.5 / 16.0, 4.5 / 16.0)).normalize() * PLANET_RADIUS;
-        let tangent = Vector::X;
+        let chunk_seam_pt = patch.get(&Vec2::new(1.0, 4.5 / 16.0)).normalize() * PLANET_RADIUS;
+        let face_edge_patch = Patch::new(
+            &Coords {
+                x: 2u32.pow(12) - 1,
+                y: 2048,
+                face: Face::Pz,
+            },
+            2u32.pow(12),
+        );
+        let face_seam_pt =
+            face_edge_patch.get(&Vec2::new(1.0, 4.5 / 16.0)).normalize() * PLANET_RADIUS;
         let ball = Ball { radius: 1.0 };
 
-        for seam_pt in [edge_pt, diag_pt] {
+        for (seam_pt, tangent) in [
+            (edge_pt, Vector::X),
+            (diag_pt, Vector::X),
+            (chunk_seam_pt, Vector::X),
+            (face_seam_pt, Vector::new(1.0, 0.0, -1.0).normalize()),
+        ] {
             let radial = seam_pt.normalize();
             let center = seam_pt + radial * 0.95 + tangent * 0.2;
             let mut manifolds = Vec::<ContactManifold<(), ()>>::new();
