@@ -426,33 +426,142 @@ impl PointQuery for Planet {
     }
 
     fn project_local_point_and_get_feature(&self, pt: Vector) -> (PointProjection, FeatureId) {
-        // TODO: Optimize/fix this by projecting `pt` onto the cubemap, then scanning *outward* from
-        // the quad containing the projected point until all remaining triangles must be further
-        // than the closest triangle found so far, regardless of height
-        let coords = Coords::from_vector(self.terrain.face_resolution(), &na3f32(pt));
-        let distance2 = |x: Vector| x.distance_squared(pt);
-        let (slot, data) = self.get_chunk(&coords);
-        let quad_max = self.chunk_resolution - 2;
-        let mut best: Option<(u32, PointProjection, FeatureId, f64)> = None;
-        data.header.patch.map_triangles_in_range(
-            UVec2::ZERO,
-            UVec2::splat(quad_max),
+        let face_res = self.terrain.face_resolution();
+        let quad_res = self.chunk_resolution - 1;
+        let seed_dir = if pt == Vector::ZERO { Vector::X } else { pt };
+        let seed_coords = Coords::from_vector(face_res, &na3f32(seed_dir));
+        let (seed_slot, seed_data) = self.get_chunk(&seed_coords);
+
+        // Seed an upper bound from the single quad directly beneath `pt`.
+        let uv = seed_data.header.patch.project(&seed_dir);
+        let seed_quad = UVec2::new(
+            ((uv.x * f64::from(quad_res)) as u32).min(quad_res - 1),
+            ((uv.y * f64::from(quad_res)) as u32).min(quad_res - 1),
+        );
+
+        let mut best_slot = seed_slot;
+        let mut best_idx = 0u32;
+        let mut best_proj = PointProjection::new(false, Vector::ZERO);
+        let mut best_feature = FeatureId::Unknown;
+        let mut best_d2 = f64::INFINITY;
+        seed_data.header.patch.map_triangles_in_range(
+            seed_quad,
+            seed_quad,
             self.radius,
             self.chunk_resolution,
-            &data.samples,
+            &seed_data.samples,
             |idx, tri| {
                 let (proj, feature) = tri.project_local_point_and_get_feature(pt);
-                let d2 = distance2(proj.point);
-                if best.as_ref().is_none_or(|b| d2 < b.3) {
-                    best = Some((idx, proj, feature, d2));
+                let d2 = proj.point.distance_squared(pt);
+                if d2 < best_d2 {
+                    best_idx = idx;
+                    best_proj = proj;
+                    best_feature = feature;
+                    best_d2 = d2;
                 }
                 true
             },
         );
-        let (idx, mut nearest, feature, _) = best.unwrap();
-        // TODO: Check neighborhood, so we don't miss as many cliff faces
-        nearest.subshape = self.subshape_id(slot, idx);
-        (nearest, feature)
+        if best_d2 == 0.0 {
+            best_proj.subshape = self.subshape_id(best_slot, best_idx);
+            return (best_proj, best_feature);
+        }
+
+        // Any closer triangle anywhere on the planet must intersect the sphere of radius `best_d`
+        // around `pt`. Tighten both `best_d` and `search_aabb` as closer hits are found.
+        let mut best_d = best_d2.sqrt();
+        let mut search_aabb = Aabb::from_half_extents(pt, Vector::splat(best_d));
+        let distance = pt.length();
+        let cone_theta = if best_d >= distance {
+            None
+        } else {
+            // Tighten the cone half-angle using the sphere–sphere cap intersection against
+            // `max_radius()` when `pt` is high above the surface.
+            let max_r = self.max_radius();
+            let d2_minus_b2 = distance * distance - best_d2;
+            Some(if d2_minus_b2 > max_r * max_r {
+                let cos_theta =
+                    ((d2_minus_b2 + max_r * max_r) / (2.0 * distance * max_r)).clamp(-1.0, 1.0);
+                cos_theta.acos() as f32
+            } else {
+                (best_d / distance).asin() as f32
+            })
+        };
+
+        let mut visit_chunk = |chunk_coords: Coords| {
+            let (slot, owned_data);
+            let data: &ChunkData = if chunk_coords == seed_coords {
+                slot = seed_slot;
+                &seed_data
+            } else {
+                let (s, d) = self.get_chunk(&chunk_coords);
+                slot = s;
+                owned_data = d;
+                &owned_data
+            };
+            if self.radius + f64::from(data.header.max) + best_d < distance
+                || self.radius + f64::from(data.header.min) - best_d > distance
+            {
+                return;
+            }
+            let Some((lower, upper)) = data
+                .header
+                .patch
+                .quad_range_within(&search_aabb, self.chunk_resolution)
+            else {
+                return;
+            };
+            if chunk_coords == seed_coords && lower == seed_quad && upper == seed_quad {
+                return;
+            }
+            data.header.patch.map_triangles_in_range(
+                lower,
+                upper,
+                self.radius,
+                self.chunk_resolution,
+                &data.samples,
+                |idx, tri| {
+                    if !triangle_intersects_aabb(&tri, &search_aabb) {
+                        return true;
+                    }
+                    let (proj, feature) = tri.project_local_point_and_get_feature(pt);
+                    let d2 = proj.point.distance_squared(pt);
+                    if d2 < best_d2 {
+                        best_slot = slot;
+                        best_idx = idx;
+                        best_proj = proj;
+                        best_feature = feature;
+                        best_d2 = d2;
+                        best_d = d2.sqrt();
+                        search_aabb = Aabb::from_half_extents(pt, Vector::splat(best_d));
+                        if best_d2 == 0.0 {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+        };
+
+        match cone_theta {
+            None => {
+                for face in Face::iter() {
+                    for y in 0..face_res {
+                        for x in 0..face_res {
+                            visit_chunk(Coords { x, y, face });
+                        }
+                    }
+                }
+            }
+            Some(theta) => {
+                for chunk_coords in Coords::neighborhood(face_res, na3f32(pt), theta) {
+                    visit_chunk(chunk_coords);
+                }
+            }
+        }
+
+        best_proj.subshape = self.subshape_id(best_slot, best_idx);
+        (best_proj, best_feature)
     }
 }
 
@@ -1861,6 +1970,56 @@ mod tests {
             .expect("hit not found");
         assert_eq!(hit.subshape, proj.subshape);
         assert!(hit.subshape < planet.triangles_per_chunk() * 32);
+    }
+
+    #[test]
+    fn project_point_finds_neighboring_chunk_cliff_and_handles_extremes() {
+        /// Terrain where chunk (1, 0) on Face::Pz is raised by 500 m, creating a vertical cliff
+        /// along the shared boundary with chunk (0, 0).
+        struct CliffTerrain;
+        impl Terrain for CliffTerrain {
+            fn sample(&self, coords: &Coords, out: &mut [f32]) {
+                let h = if coords.face == Face::Pz && coords.x == 1 && coords.y == 0 {
+                    500.0
+                } else {
+                    0.0
+                };
+                out.fill(h);
+            }
+            fn face_resolution(&self) -> u32 {
+                2
+            }
+            fn chunk_resolution(&self) -> u32 {
+                5
+            }
+            fn max_height(&self) -> f32 {
+                500.0
+            }
+            fn min_height(&self) -> f32 {
+                0.0
+            }
+        }
+
+        const RADIUS: f64 = 10_000.0;
+        let planet = Planet::new(Arc::new(CliffTerrain), 32, RADIUS);
+
+        // Point slightly inside chunk (0, 0) at height +490 m: the floor directly beneath it is
+        // 490 m away, while the raised neighbor chunk (1, 0) is only ~10 m away across the border.
+        let pt = Vector::new(-10.0, -5000.0, 10_000.0).normalize() * (RADIUS + 490.0);
+        let (proj, _) = planet.project_local_point_and_get_feature(pt);
+        let dist = proj.point.distance(pt);
+        assert!(
+            dist < 50.0,
+            "expected projection onto nearby neighbor cliff (< 50 m), got dist={dist}"
+        );
+
+        // Origin and high-altitude points must project cleanly without panicking.
+        let (origin_proj, _) = planet.project_local_point_and_get_feature(Vector::ZERO);
+        assert!(origin_proj.point.length() >= RADIUS * 0.5);
+
+        let high_pt = Vector::new(0.0, 0.0, RADIUS + 100_000.0);
+        let (high_proj, _) = planet.project_local_point_and_get_feature(high_pt);
+        assert!(high_proj.point.distance(high_pt) < 100_100.0);
     }
 
     #[test]
