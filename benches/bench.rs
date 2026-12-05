@@ -226,6 +226,24 @@ fn collision(c: &mut Criterion) {
         });
     });
 
+    c.bench_function("cast shapes long diagonal", |b| {
+        let small_ball = Ball { radius: 20.0 };
+        let pos = Pose::translation(PLANET_RADIUS + 800.0, 500.0, 500.0);
+        let vel = Vector::new(-0.1, 1.0, 1.0).normalize();
+        let options = ShapeCastOptions {
+            max_time_of_impact: 12_000.0,
+            stop_at_penetration: false,
+            ..Default::default()
+        };
+        b.iter(|| {
+            std::hint::black_box(
+                PlanetDispatcher
+                    .cast_shapes(&pos, vel, &planet, &small_ball, options)
+                    .unwrap(),
+            );
+        });
+    });
+
     c.bench_function("cast shapes nonlinear", |b| {
         let nl_ball = Ball { radius: 2.0 };
         let motion_planet = NonlinearRigidMotion::constant_position(Pose::identity());

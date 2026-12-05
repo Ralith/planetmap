@@ -45,6 +45,37 @@ fn triangle_intersects_aabb(triangle: &Triangle, aabb: &Aabb) -> bool {
         && maxs.z >= aabb.mins.z
 }
 
+/// Return the `[enter, exit]` TOI interval where `ray` intersects `aabb` within `[0, max_toi]`.
+#[inline]
+fn ray_aabb_interval(ray: &Ray, aabb: &Aabb, max_toi: f64) -> Option<(f64, f64)> {
+    let mut tmin = 0.0f64;
+    let mut tmax = max_toi;
+    for i in 0..3 {
+        let o = ray.origin[i];
+        let d = ray.dir[i];
+        let min = aabb.mins[i];
+        let max = aabb.maxs[i];
+        if d == 0.0 {
+            if o < min || o > max {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (min - o) * inv;
+            let mut t1 = (max - o) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some((tmin, tmax))
+}
+
 /// Convert a `parry` vector to the nalgebra type consumed by the `cubemap` module
 fn na3f32(v: Vector) -> na::Vector3<f32> {
     na::Vector3::new(v.x as f32, v.y as f32, v.z as f32)
@@ -254,6 +285,96 @@ impl Planet {
             })
         };
         // Iterate over each overlapping chunk
+        if bounds.radius() >= distance {
+            'outer: for face in Face::iter() {
+                for y in 0..face_res {
+                    for x in 0..face_res {
+                        if !visit_chunk(Coords { x, y, face }) {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        } else {
+            for chunk_coords in Coords::neighborhood(
+                face_res,
+                na3f32(dir),
+                (bounds.radius() / distance).asin() as f32,
+            ) {
+                if !visit_chunk(chunk_coords) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Visit triangles along a linearly swept AABB corridor `(sweep_ray, half_extents)` over
+    /// `[0, *max_toi]`, culling off-corridor chunks *before* loading them into the cache and
+    /// tightening the per-chunk quad range to the chunk's `[enter, exit]` ray segment.
+    ///
+    /// `f` may tighten `*max_toi` when a closer hit is found and returns `false` to exit early.
+    fn map_elements_along_sweep(
+        &self,
+        bounds: &BoundingSphere,
+        sweep_ray: &Ray,
+        half_extents: Vector,
+        max_toi: &mut f64,
+        mut f: impl FnMut(&ChunkData, u32, u32, &Triangle, &mut f64) -> bool,
+    ) {
+        let dir = bounds.center();
+        let distance = dir.length();
+        if self.max_radius() + bounds.radius() < distance
+            || self.min_radius() - bounds.radius() > distance
+        {
+            return;
+        }
+        let face_res = self.terrain.face_resolution();
+        let min_r = self.min_radius();
+        let max_r = self.max_radius();
+        let mut visit_chunk = |chunk_coords: Coords| -> bool {
+            // Coarse pre-load cull: skip off-corridor chunks before locking the cache or sampling.
+            let coarse = Patch::new(&chunk_coords, face_res).conservative_aabb(min_r, max_r);
+            let coarse_expanded = Aabb::new(coarse.mins - half_extents, coarse.maxs + half_extents);
+            if ray_aabb_interval(sweep_ray, &coarse_expanded, *max_toi).is_none() {
+                return true;
+            }
+
+            let (slot, data) = self.get_chunk(&chunk_coords);
+            // Exact post-load cull using the chunk's actual vertex AABB; also yields the tight
+            // `[t_enter, t_exit]` sub-interval where the corridor overlaps this chunk.
+            let exact_expanded = Aabb::new(
+                data.header.aabb.mins - half_extents,
+                data.header.aabb.maxs + half_extents,
+            );
+            let Some((t_enter, t_exit)) = ray_aabb_interval(sweep_ray, &exact_expanded, *max_toi)
+            else {
+                return true;
+            };
+            let p_enter = sweep_ray.point_at(t_enter);
+            let p_exit = sweep_ray.point_at(t_exit);
+            let chunk_sweep_aabb = Aabb::new(
+                p_enter.min(p_exit) - half_extents,
+                p_enter.max(p_exit) + half_extents,
+            );
+            let Some((lower, upper)) = data
+                .header
+                .patch
+                .quad_range_within(&chunk_sweep_aabb, self.chunk_resolution)
+            else {
+                return true;
+            };
+            data.map_triangles_in_range(lower, upper, self.chunk_resolution, |index, triangle| {
+                let tri_expanded = Aabb::new(
+                    triangle.a.min(triangle.b).min(triangle.c) - half_extents,
+                    triangle.a.max(triangle.b).max(triangle.c) + half_extents,
+                );
+                if ray_aabb_interval(sweep_ray, &tri_expanded, *max_toi).is_none() {
+                    return true;
+                }
+                f(&data, slot, index, &triangle, max_toi)
+            })
+        };
+
         if bounds.radius() >= distance {
             'outer: for face in Face::iter() {
                 for y in 0..face_res {
@@ -630,6 +751,7 @@ impl Cache {
 #[repr(C)]
 struct ChunkHeader {
     patch: Patch,
+    aabb: Aabb,
     coords: Coords,
     min: f32,
     max: f32,
@@ -663,6 +785,7 @@ impl ChunkData {
                     c: Vector::ZERO,
                     d: Vector::ZERO,
                 },
+                aabb: Aabb::new_invalid(),
                 coords: Coords {
                     x: 0,
                     y: 0,
@@ -725,14 +848,18 @@ impl ChunkData {
         let patch = Patch::new(&coords, face_resolution);
         let quad_res = chunk_resolution - 1;
         let inv_quad_res = 1.0 / f64::from(quad_res);
+        let mut aabb_mins = Vector::splat(f64::INFINITY);
+        let mut aabb_maxs = Vector::splat(f64::NEG_INFINITY);
         for y in 0..chunk_resolution {
             let py = f64::from(y) * inv_quad_res;
             let row = (y * chunk_resolution) as usize;
             for x in 0..chunk_resolution {
                 let dir = patch.get(&Vec2::new(f64::from(x) * inv_quad_res, py));
                 let displacement = samples[row + x as usize];
-                self.vertices[row + x as usize] =
-                    dir.normalize() * (radius + f64::from(displacement));
+                let v = dir.normalize() * (radius + f64::from(displacement));
+                aabb_mins = aabb_mins.min(v);
+                aabb_maxs = aabb_maxs.max(v);
+                self.vertices[row + x as usize] = v;
             }
         }
 
@@ -749,6 +876,7 @@ impl ChunkData {
         }
 
         self.header.patch = patch;
+        self.header.aabb = Aabb::new(aabb_mins, aabb_maxs);
         self.header.coords = coords;
         self.header.min = min;
         self.header.max = max;
@@ -951,18 +1079,15 @@ fn compute_toi(
         start_aabb.merged(&end)
     };
     let mut options = options;
+    let mut max_toi = options.max_time_of_impact;
     let mut closest = None::<ShapeCastHit>;
-    planet.map_elements_in_local_sphere(
+    planet.map_elements_along_sweep(
         &initial_aabb.bounding_sphere(),
-        &initial_aabb,
-        |_, slot, index, triangle| {
-            // Raycast against the Minkowski sum of the triangle's AABB and `other`'s AABB to cull
-            // off-corridor triangles and triangles beyond the tightened `max_time_of_impact`.
-            let mins = triangle.a.min(triangle.b).min(triangle.c) - half_extents;
-            let maxs = triangle.a.max(triangle.b).max(triangle.c) + half_extents;
-            if !Aabb::new(mins, maxs).intersects_local_ray(&sweep_ray, options.max_time_of_impact) {
-                return true;
-            }
+        &sweep_ray,
+        half_extents,
+        &mut max_toi,
+        |_, slot, index, triangle, max_toi| {
+            options.max_time_of_impact = *max_toi;
             let impact = if flipped {
                 dispatcher.cast_shapes(pos12, vel12, other, triangle, options)
             } else {
@@ -976,7 +1101,7 @@ fn compute_toi(
                     impact.subshape1 = subshape;
                 }
                 if closest.is_none_or(|x| impact.time_of_impact < x.time_of_impact) {
-                    options.max_time_of_impact = impact.time_of_impact;
+                    *max_toi = impact.time_of_impact;
                     closest = Some(impact);
                     if impact.time_of_impact == 0.0 {
                         return false;
@@ -1053,22 +1178,9 @@ fn compute_nonlinear_toi(
         }
     });
     let initial_aabb = compute_swept_aabb(end_time);
-    let mut swept_aabb = initial_aabb;
-    let mut end_time = end_time;
     let mut closest = None::<ShapeCastHit>;
-    planet.map_elements_in_local_sphere(
-        &initial_aabb.bounding_sphere(),
-        &initial_aabb,
-        |_, slot, index, triangle| {
-            if let Some((sweep_ray, half_extents)) = linear_sweep {
-                let mins = triangle.a.min(triangle.b).min(triangle.c) - half_extents;
-                let maxs = triangle.a.max(triangle.b).max(triangle.c) + half_extents;
-                if !Aabb::new(mins, maxs).intersects_local_ray(&sweep_ray, end_time - start_time) {
-                    return true;
-                }
-            } else if !triangle_intersects_aabb(triangle, &swept_aabb) {
-                return true;
-            }
+    let mut test_triangle =
+        |slot: u32, index: u32, triangle: &Triangle, cur_end: &mut Real| -> bool {
             let impact = if flipped {
                 dispatcher.cast_shapes_nonlinear(
                     motion_other,
@@ -1076,7 +1188,7 @@ fn compute_nonlinear_toi(
                     motion_planet,
                     triangle,
                     start_time,
-                    end_time,
+                    *cur_end,
                     stop_at_penetration,
                 )
             } else {
@@ -1086,7 +1198,7 @@ fn compute_nonlinear_toi(
                     motion_other,
                     other,
                     start_time,
-                    end_time,
+                    *cur_end,
                     stop_at_penetration,
                 )
             };
@@ -1111,9 +1223,8 @@ fn compute_nonlinear_toi(
                 if is_better {
                     closest = Some(impact);
                     if impact.status != ShapeCastStatus::Failed {
-                        if impact.time_of_impact < end_time {
-                            end_time = impact.time_of_impact;
-                            swept_aabb = compute_swept_aabb(end_time);
+                        if impact.time_of_impact < *cur_end {
+                            *cur_end = impact.time_of_impact;
                         }
                         if impact.time_of_impact <= start_time {
                             return false;
@@ -1122,8 +1233,41 @@ fn compute_nonlinear_toi(
                 }
             }
             true
-        },
-    );
+        };
+
+    if let Some((sweep_ray, half_extents)) = linear_sweep {
+        let mut max_dt = end_time - start_time;
+        planet.map_elements_along_sweep(
+            &initial_aabb.bounding_sphere(),
+            &sweep_ray,
+            half_extents,
+            &mut max_dt,
+            |_, slot, index, triangle, max_dt| {
+                let mut cur_end = start_time + *max_dt;
+                let cont = test_triangle(slot, index, triangle, &mut cur_end);
+                *max_dt = (cur_end - start_time).max(0.0);
+                cont
+            },
+        );
+    } else {
+        let mut swept_aabb = initial_aabb;
+        let mut cur_end = end_time;
+        planet.map_elements_in_local_sphere(
+            &initial_aabb.bounding_sphere(),
+            &initial_aabb,
+            |_, slot, index, triangle| {
+                if !triangle_intersects_aabb(triangle, &swept_aabb) {
+                    return true;
+                }
+                let prev_end = cur_end;
+                let cont = test_triangle(slot, index, triangle, &mut cur_end);
+                if cur_end < prev_end {
+                    swept_aabb = compute_swept_aabb(cur_end);
+                }
+                cont
+            },
+        );
+    }
     closest
 }
 
@@ -1504,6 +1648,24 @@ impl Patch {
             c: corner(coords, face_resolution, [0.0, 1.0]),
             d: corner(coords, face_resolution, [1.0, 1.0]),
         }
+    }
+
+    /// Conservative 3D AABB enclosing the spherical shell `[min_r, max_r]` over this patch.
+    fn conservative_aabb(&self, min_r: f64, max_r: f64) -> Aabb {
+        let corners = [self.a, self.b, self.c, self.d];
+        let mut mins = Vector::splat(f64::INFINITY);
+        let mut maxs = Vector::splat(f64::NEG_INFINITY);
+        for c in corners {
+            let lo = c * min_r;
+            let hi = c * max_r;
+            mins = mins.min(lo).min(hi);
+            maxs = maxs.max(lo).max(hi);
+        }
+        // Account for outward spherical bulge beyond the flat chord of the four corners.
+        let center = (self.a + self.b + self.c + self.d).normalize();
+        let min_cos = corners.iter().map(|c| c.dot(center)).fold(1.0f64, f64::min);
+        let sagitta = max_r * (1.0 - min_cos).max(0.0);
+        Aabb::new(mins, maxs).loosened(sagitta)
     }
 
     /// Map a point from patch space to a direction in sphere space
