@@ -141,15 +141,6 @@ impl Planet {
         self.min_radius
     }
 
-    #[cfg(test)]
-    fn sample(&self, coords: &Coords) -> Box<[f32]> {
-        let mut samples =
-            vec![0.0; self.chunk_resolution as usize * self.chunk_resolution as usize]
-                .into_boxed_slice();
-        self.terrain.sample(coords, &mut samples[..]);
-        samples
-    }
-
     fn get_chunk(&self, coords: &Coords) -> (u32, Arc<ChunkData>) {
         let recycled = {
             let mut cache = self.cache.lock().unwrap();
@@ -158,12 +149,16 @@ impl Planet {
             }
             cache.spare.take()
         };
-        let mut data = recycled.unwrap_or_else(|| {
-            ChunkData::new_arc(self.chunk_resolution as usize * self.chunk_resolution as usize)
-        });
+        let mut data = recycled.unwrap_or_else(|| ChunkData::new_arc(self.chunk_resolution));
         Arc::get_mut(&mut data)
             .expect("unique chunk buffer")
-            .populate(*coords, self.terrain.face_resolution(), &*self.terrain);
+            .populate(
+                *coords,
+                self.terrain.face_resolution(),
+                self.chunk_resolution,
+                self.radius,
+                &*self.terrain,
+            );
         let cache = &mut *self.cache.lock().unwrap();
         match cache.index.entry(*coords) {
             hash_map::Entry::Occupied(e) => {
@@ -251,19 +246,12 @@ impl Planet {
             else {
                 return true;
             };
-            data.header.patch.map_triangles_in_range(
-                lower,
-                upper,
-                self.radius,
-                self.chunk_resolution,
-                &data.samples,
-                |index, triangle| {
-                    if !triangle_intersects_aabb(&triangle, aabb) {
-                        return true;
-                    }
-                    f(&data, slot, index, &triangle)
-                },
-            )
+            data.map_triangles_in_range(lower, upper, self.chunk_resolution, |index, triangle| {
+                if !triangle_intersects_aabb(&triangle, aabb) {
+                    return true;
+                }
+                f(&data, slot, index, &triangle)
+            })
         };
         // Iterate over each overlapping chunk
         if bounds.radius() >= distance {
@@ -359,8 +347,8 @@ impl RayCast for Planet {
                 &ray,
                 remaining_toi,
                 |quad| {
-                    let tris = quad
-                        .displace(self.radius, self.chunk_resolution, &data.samples)
+                    let tris = data
+                        .quad(self.chunk_resolution, quad.position.x, quad.position.y)
                         .triangles();
                     let Some((tri, mut hit)) = tris
                         .into_iter()
@@ -458,12 +446,10 @@ impl PointQuery for Planet {
         let mut best_proj = PointProjection::new(false, Vector::ZERO);
         let mut best_feature = FeatureId::Unknown;
         let mut best_d2 = f64::INFINITY;
-        seed_data.header.patch.map_triangles_in_range(
+        seed_data.map_triangles_in_range(
             seed_quad,
             seed_quad,
-            self.radius,
             self.chunk_resolution,
-            &seed_data.samples,
             |idx, tri| {
                 let (proj, feature) = tri.project_local_point_and_get_feature(pt);
                 let d2 = proj.point.distance_squared(pt);
@@ -528,33 +514,26 @@ impl PointQuery for Planet {
             if chunk_coords == seed_coords && lower == seed_quad && upper == seed_quad {
                 return;
             }
-            data.header.patch.map_triangles_in_range(
-                lower,
-                upper,
-                self.radius,
-                self.chunk_resolution,
-                &data.samples,
-                |idx, tri| {
-                    if !triangle_intersects_aabb(&tri, &search_aabb) {
-                        return true;
+            data.map_triangles_in_range(lower, upper, self.chunk_resolution, |idx, tri| {
+                if !triangle_intersects_aabb(&tri, &search_aabb) {
+                    return true;
+                }
+                let (proj, feature) = tri.project_local_point_and_get_feature(pt);
+                let d2 = proj.point.distance_squared(pt);
+                if d2 < best_d2 {
+                    best_slot = slot;
+                    best_idx = idx;
+                    best_proj = proj;
+                    best_feature = feature;
+                    best_d2 = d2;
+                    best_d = d2.sqrt();
+                    search_aabb = Aabb::from_half_extents(pt, Vector::splat(best_d));
+                    if best_d2 == 0.0 {
+                        return false;
                     }
-                    let (proj, feature) = tri.project_local_point_and_get_feature(pt);
-                    let d2 = proj.point.distance_squared(pt);
-                    if d2 < best_d2 {
-                        best_slot = slot;
-                        best_idx = idx;
-                        best_proj = proj;
-                        best_feature = feature;
-                        best_d2 = d2;
-                        best_d = d2.sqrt();
-                        search_aabb = Aabb::from_half_extents(pt, Vector::splat(best_d));
-                        if best_d2 == 0.0 {
-                            return false;
-                        }
-                    }
-                    true
-                },
-            );
+                }
+                true
+            });
         };
 
         match cone_theta {
@@ -647,26 +626,29 @@ impl Cache {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug)]
 #[repr(C)]
 struct ChunkHeader {
     patch: Patch,
     coords: Coords,
     min: f32,
     max: f32,
+    flip_bits: Box<[u64]>,
 }
 
 #[derive(Debug)]
 #[repr(C)]
 struct ChunkData {
     header: ChunkHeader,
-    samples: [f32],
+    vertices: [Vector],
 }
 
 impl ChunkData {
-    fn new_arc(sample_count: usize) -> Arc<Self> {
-        let (layout, samples_offset) = alloc::Layout::new::<ChunkHeader>()
-            .extend(alloc::Layout::array::<f32>(sample_count).unwrap())
+    fn new_arc(chunk_resolution: u32) -> Arc<Self> {
+        let vertex_count = (chunk_resolution as usize) * (chunk_resolution as usize);
+        let quad_count = ((chunk_resolution - 1) as usize).pow(2);
+        let (layout, vertices_offset) = alloc::Layout::new::<ChunkHeader>()
+            .extend(alloc::Layout::array::<Vector>(vertex_count).unwrap())
             .unwrap();
         let layout = layout.pad_to_align();
         let boxed = unsafe {
@@ -688,11 +670,13 @@ impl ChunkData {
                 },
                 min: 0.0,
                 max: 0.0,
+                flip_bits: vec![0; quad_count.div_ceil(64)].into_boxed_slice(),
             });
-            mem.add(samples_offset)
-                .cast::<f32>()
-                .write_bytes(0, sample_count);
-            let ptr = ptr::slice_from_raw_parts_mut(mem, sample_count) as *mut Self;
+            let verts = mem.add(vertices_offset).cast::<Vector>();
+            for i in 0..vertex_count {
+                verts.add(i).write(Vector::ZERO);
+            }
+            let ptr = ptr::slice_from_raw_parts_mut(mem, vertex_count) as *mut Self;
             let boxed = Box::from_raw(ptr);
             debug_assert_eq!(alloc::Layout::for_value(&*boxed), layout);
             boxed
@@ -700,9 +684,33 @@ impl ChunkData {
         Arc::from(boxed)
     }
 
-    fn populate(&mut self, coords: Coords, face_resolution: u32, terrain: &dyn Terrain) {
-        terrain.sample(&coords, &mut self.samples);
-        let mut iter = self.samples.iter().copied();
+    #[inline]
+    fn quad_flipped(&self, quad_idx: u32) -> bool {
+        let i = quad_idx as usize;
+        (self.header.flip_bits[i >> 6] >> (i & 63)) & 1 != 0
+    }
+
+    fn populate(
+        &mut self,
+        coords: Coords,
+        face_resolution: u32,
+        chunk_resolution: u32,
+        radius: f64,
+        terrain: &dyn Terrain,
+    ) {
+        let vertex_count = (chunk_resolution as usize) * (chunk_resolution as usize);
+        const STACK_SAMPLES: usize = 33 * 33;
+        let mut stack_samples = [0.0f32; STACK_SAMPLES];
+        let mut heap_samples;
+        let samples: &mut [f32] = if vertex_count <= STACK_SAMPLES {
+            &mut stack_samples[..vertex_count]
+        } else {
+            heap_samples = vec![0.0f32; vertex_count];
+            &mut heap_samples
+        };
+
+        terrain.sample(&coords, samples);
+        let mut iter = samples.iter().copied();
         let first = iter.next().expect("empty sample array");
         let mut min = first;
         let mut max = first;
@@ -713,12 +721,79 @@ impl ChunkData {
                 max = sample;
             }
         }
-        self.header = ChunkHeader {
-            patch: Patch::new(&coords, face_resolution),
-            coords,
-            min,
-            max,
-        };
+
+        let patch = Patch::new(&coords, face_resolution);
+        let quad_res = chunk_resolution - 1;
+        let inv_quad_res = 1.0 / f64::from(quad_res);
+        for y in 0..chunk_resolution {
+            let py = f64::from(y) * inv_quad_res;
+            let row = (y * chunk_resolution) as usize;
+            for x in 0..chunk_resolution {
+                let dir = patch.get(&Vec2::new(f64::from(x) * inv_quad_res, py));
+                let displacement = samples[row + x as usize];
+                self.vertices[row + x as usize] =
+                    dir.normalize() * (radius + f64::from(displacement));
+            }
+        }
+
+        let bits = &mut *self.header.flip_bits;
+        bits.fill(0);
+        for y in 0..quad_res {
+            let quad_row = y * quad_res;
+            for x in 0..quad_res {
+                if should_flip_quad(samples, chunk_resolution, x, y) {
+                    let i = (quad_row + x) as usize;
+                    bits[i >> 6] |= 1u64 << (i & 63);
+                }
+            }
+        }
+
+        self.header.patch = patch;
+        self.header.coords = coords;
+        self.header.min = min;
+        self.header.max = max;
+    }
+
+    #[inline]
+    fn quad(&self, chunk_resolution: u32, x: u32, y: u32) -> DisplacedQuad {
+        let row0 = (y * chunk_resolution + x) as usize;
+        let row1 = row0 + chunk_resolution as usize;
+        let quad_idx = y * (chunk_resolution - 1) + x;
+        DisplacedQuad {
+            corners: [
+                self.vertices[row0],
+                self.vertices[row0 + 1],
+                self.vertices[row1],
+                self.vertices[row1 + 1],
+            ],
+            flip: self.quad_flipped(quad_idx),
+        }
+    }
+
+    /// Invoke `f` on every triangle in the inclusive quad range `[lower, upper]`.
+    ///
+    /// Returns `false` if `f` requested early exit.
+    fn map_triangles_in_range(
+        &self,
+        lower: UVec2,
+        upper: UVec2,
+        chunk_resolution: u32,
+        mut f: impl FnMut(u32, Triangle) -> bool,
+    ) -> bool {
+        let quad_res = chunk_resolution - 1;
+        for y in lower.y..=upper.y {
+            let base_row = y * quad_res;
+            for x in lower.x..=upper.x {
+                let quad = self.quad(chunk_resolution, x, y);
+                let base_idx = (base_row + x) << 1;
+                for (i, tri) in quad.triangles().into_iter().enumerate() {
+                    if !f(base_idx | i as u32, tri) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1462,14 +1537,6 @@ impl Patch {
             .clamp(Vec2::ZERO, Vec2::ONE)
     }
 
-    #[cfg(test)]
-    fn quads(&self, chunk_resolution: u32) -> impl Iterator<Item = Quad> + '_ {
-        let quad_resolution = chunk_resolution - 1;
-        (0..quad_resolution).flat_map(move |y| {
-            (0..quad_resolution).map(move |x| Quad::new(self, quad_resolution, UVec2::new(x, y)))
-        })
-    }
-
     fn quad_range_within(&self, aabb: &Aabb, chunk_resolution: u32) -> Option<(UVec2, UVec2)> {
         let quad_resolution = chunk_resolution - 1;
         let verts = aabb.vertices();
@@ -1502,110 +1569,6 @@ impl Patch {
             Some((UVec2::ZERO, UVec2::splat(quad_resolution - 1)))
         }
     }
-
-    /// Invoke `f` on every triangle in the inclusive quad range `[lower, upper]`, deduplicating
-    /// vertex interpolation and normalization across shared quad corners.
-    ///
-    /// Returns `false` if `f` requested early exit.
-    fn map_triangles_in_range(
-        &self,
-        lower: UVec2,
-        upper: UVec2,
-        radius: f64,
-        chunk_resolution: u32,
-        samples: &[f32],
-        mut f: impl FnMut(u32, Triangle) -> bool,
-    ) -> bool {
-        let quad_resolution = chunk_resolution - 1;
-        let inv_quad_res = 1.0 / f64::from(quad_resolution);
-
-        // Fast path for a single quad: avoid filling a vertex grid buffer.
-        if lower == upper {
-            let quad = Quad::new(self, quad_resolution, lower);
-            let base_idx = quad.index(chunk_resolution) << 1;
-            for (i, tri) in quad
-                .displace(radius, chunk_resolution, samples)
-                .triangles()
-                .into_iter()
-                .enumerate()
-            {
-                if !f(base_idx | i as u32, tri) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        let vx_count = (upper.x - lower.x + 2) as usize;
-        let vy_count = (upper.y - lower.y + 2) as usize;
-
-        const STACK_ROW_CAP: usize = 65;
-        let mut stack_buf = [Vector::ZERO; STACK_ROW_CAP * 2];
-        let mut heap_buf;
-        let (mut prev_row, mut curr_row): (&mut [Vector], &mut [Vector]) =
-            if vx_count <= STACK_ROW_CAP {
-                let (a, b) = stack_buf.split_at_mut(STACK_ROW_CAP);
-                (&mut a[..vx_count], &mut b[..vx_count])
-            } else {
-                heap_buf = vec![Vector::ZERO; vx_count * 2];
-                heap_buf.split_at_mut(vx_count)
-            };
-
-        let fill_row = |sy: u32, row: &mut [Vector]| {
-            let py = f64::from(sy) * inv_quad_res;
-            let sample_row = (sy * chunk_resolution) as usize;
-            for (dx, dst) in row.iter_mut().enumerate() {
-                let sx = lower.x + dx as u32;
-                let dir = self.get(&Vec2::new(f64::from(sx) * inv_quad_res, py));
-                let displacement = samples[sample_row + sx as usize];
-                *dst = dir.normalize() * (radius + f64::from(displacement));
-            }
-        };
-
-        fill_row(lower.y, prev_row);
-        for dy in 0..(vy_count - 1) {
-            let y = lower.y + dy as u32;
-            fill_row(y + 1, curr_row);
-            for dx in 0..(vx_count - 1) {
-                let x = lower.x + dx as u32;
-                let quad = DisplacedQuad {
-                    corners: [
-                        prev_row[dx],
-                        prev_row[dx + 1],
-                        curr_row[dx],
-                        curr_row[dx + 1],
-                    ],
-                    flip: should_flip_quad(samples, chunk_resolution, x, y),
-                };
-                let base_idx = (y * quad_resolution + x) << 1;
-                for (i, tri) in quad.triangles().into_iter().enumerate() {
-                    if !f(base_idx | i as u32, tri) {
-                        return false;
-                    }
-                }
-            }
-            std::mem::swap(&mut prev_row, &mut curr_row);
-        }
-
-        true
-    }
-
-    #[cfg(test)]
-    fn triangles<'a>(
-        &'a self,
-        radius: f64,
-        chunk_resolution: u32,
-        samples: &'a [f32],
-    ) -> impl Iterator<Item = (u32, Triangle)> + 'a {
-        self.quads(chunk_resolution).flat_map(move |quad| {
-            let index = quad.index(chunk_resolution);
-            quad.displace(radius, chunk_resolution, samples)
-                .triangles()
-                .into_iter()
-                .enumerate()
-                .map(move |(i, tri)| ((index << 1) | i as u32, tri))
-        })
-    }
 }
 
 /// Identifies a pair of triangles within a patch
@@ -1629,25 +1592,6 @@ impl Quad {
     fn index(&self, chunk_resolution: u32) -> u32 {
         self.position.y * (chunk_resolution - 1) + self.position.x
     }
-
-    fn displace(&self, radius: f64, chunk_resolution: u32, chunk_samples: &[f32]) -> DisplacedQuad {
-        let offsets = [[0, 0], [1, 0], [0, 1], [1, 1]];
-        let mut result = self.corners;
-        for (v, offset) in result.iter_mut().zip(offsets) {
-            let sample = self.position + UVec2::from(offset);
-            let displacement = chunk_samples[(sample.y * chunk_resolution + sample.x) as usize];
-            *v = v.normalize() * (radius + f64::from(displacement));
-        }
-        DisplacedQuad {
-            corners: result,
-            flip: should_flip_quad(
-                chunk_samples,
-                chunk_resolution,
-                self.position.x,
-                self.position.y,
-            ),
-        }
-    }
 }
 
 struct DisplacedQuad {
@@ -1668,17 +1612,6 @@ impl DisplacedQuad {
     }
 }
 
-#[inline]
-fn displaced_vertex(chunk: &ChunkData, radius: f64, chunk_res: u32, vx: u32, vy: u32) -> Vector {
-    let inv_quad_res = 1.0 / f64::from(chunk_res - 1);
-    let dir = chunk.header.patch.get(&Vec2::new(
-        f64::from(vx) * inv_quad_res,
-        f64::from(vy) * inv_quad_res,
-    ));
-    let displacement = chunk.samples[(vy * chunk_res + vx) as usize];
-    dir.normalize() * (radius + f64::from(displacement))
-}
-
 impl Planet {
     /// Compute [`TrianglePseudoNormals`] for a terrain triangle from its adjacent triangles so
     /// flat and concave internal seams do not cause ghost collisions.
@@ -1696,7 +1629,7 @@ impl Planet {
         let qx = quad_idx % quad_res;
         let qy = quad_idx / quad_res;
 
-        let flip = should_flip_quad(&chunk.samples, chunk_res, qx, qy);
+        let flip = chunk.quad_flipped(quad_idx);
 
         // Directed CCW edges `(v0, v1)` of `triangle` and the grid-local coordinates of the
         // diagonal neighbor's opposite vertex.
@@ -1761,8 +1694,7 @@ impl Planet {
             *slot = edge_pn(v0, v1, v_opp);
         }
 
-        let diag_opp =
-            displaced_vertex(chunk, self.radius, chunk_res, diag_opp_xy.0, diag_opp_xy.1);
+        let diag_opp = chunk.vertices[(diag_opp_xy.1 * chunk_res + diag_opp_xy.0) as usize];
         let diag_pn = edge_pn(diag_v0, diag_v1, diag_opp);
 
         Some(TrianglePseudoNormals {
@@ -1828,7 +1760,7 @@ impl Planet {
                 (&owned_neighbor, nx, ny, shared)
             };
 
-        let n_flip = should_flip_quad(&nchunk.samples, chunk_res, nx, ny);
+        let n_flip = nchunk.quad_flipped(ny * quad_res + nx);
         let (vx, vy) = match (shared_on_neighbor, n_flip) {
             (Edge::Ny, false) => (nx + 1, ny + 1),
             (Edge::Ny, true) => (nx, ny + 1),
@@ -1839,7 +1771,7 @@ impl Planet {
             (Edge::Px, false) => (nx, ny),
             (Edge::Px, true) => (nx, ny + 1),
         };
-        displaced_vertex(nchunk, self.radius, chunk_res, vx, vy)
+        nchunk.vertices[(vy * chunk_res + vx) as usize]
     }
 }
 
@@ -1902,48 +1834,54 @@ mod tests {
             y: 0,
             face: Face::Pz,
         };
-        let samples = planet.sample(&coords);
-        let patch = Patch::new(&coords, planet.terrain.face_resolution());
-        assert_eq!(
-            patch
-                .triangles(planet.radius, planet.chunk_resolution, &samples)
-                .count(),
-            2
-        );
+        let (_, data) = planet.get_chunk(&coords);
         let expected = 1.0 / 3.0f64.sqrt();
-        for (_, tri) in patch.triangles(planet.radius, planet.chunk_resolution, &samples) {
-            assert!(tri.normal().unwrap().z > 0.0);
-            for vert in &[tri.a, tri.b, tri.c] {
-                assert!(vert.z > 0.0);
-                for coord in vert.to_array() {
-                    assert_eq!(coord.abs(), expected);
+        let mut count = 0;
+        data.map_triangles_in_range(
+            UVec2::ZERO,
+            UVec2::ZERO,
+            planet.chunk_resolution,
+            |_, tri| {
+                count += 1;
+                assert!(tri.normal().unwrap().z > 0.0);
+                for vert in &[tri.a, tri.b, tri.c] {
+                    assert!(vert.z > 0.0);
+                    for coord in vert.to_array() {
+                        assert_eq!(coord.abs(), expected);
+                    }
+                    assert_relative_eq!(vert.length(), 1.0);
                 }
-                assert_relative_eq!(vert.length(), 1.0);
-            }
-        }
+                true
+            },
+        );
+        assert_eq!(count, 2);
 
         // Interior vertices of a subdivided chunk should also lie on the sphere.
         let subdivided = Planet::new(Arc::new(FlatTerrain::new(1, 5)), 32, 6371e3);
-        let samples = subdivided.sample(&coords);
-        let patch = Patch::new(&coords, subdivided.terrain.face_resolution());
-        for (_, tri) in patch.triangles(subdivided.radius, subdivided.chunk_resolution, &samples) {
-            for vert in [tri.a, tri.b, tri.c] {
-                assert_relative_eq!(vert.length(), subdivided.radius, epsilon = 1e-6);
-            }
-        }
+        let (_, data) = subdivided.get_chunk(&coords);
+        data.map_triangles_in_range(
+            UVec2::ZERO,
+            UVec2::splat(subdivided.chunk_resolution - 2),
+            subdivided.chunk_resolution,
+            |_, tri| {
+                for vert in [tri.a, tri.b, tri.c] {
+                    assert_relative_eq!(vert.length(), subdivided.radius, epsilon = 1e-6);
+                }
+                true
+            },
+        );
     }
 
     #[test]
     fn flipped_quad_winding_matches_default() {
+        let planet = Planet::new(Arc::new(FlatTerrain::new(1, 2)), 32, 1.0);
         let coords = Coords {
             x: 0,
             y: 0,
             face: Face::Pz,
         };
-        let patch = Patch::new(&coords, 1);
-        let quad = Quad::new(&patch, 1, UVec2::ZERO);
-        let flat_samples = [0.0f32; 4];
-        let default_quad = quad.displace(1.0, 2, &flat_samples);
+        let (_, data) = planet.get_chunk(&coords);
+        let default_quad = data.quad(planet.chunk_resolution, 0, 0);
         assert!(!default_quad.flip);
         let flipped_quad = DisplacedQuad {
             corners: default_quad.corners,
@@ -2151,17 +2089,22 @@ mod tests {
             y: 0,
             face: Face::Pz,
         };
-        let samples = planet.sample(&coords);
-        let patch = Patch::new(&coords, planet.terrain.face_resolution());
+        let (_, data) = planet.get_chunk(&coords);
         let mut seen = vec![false; stride as usize];
-        for (idx, _) in patch.triangles(planet.radius, planet.chunk_resolution, &samples) {
-            assert!(
-                idx < stride,
-                "triangle index {idx} exceeds triangles_per_chunk {stride}"
-            );
-            assert!(!seen[idx as usize], "duplicate triangle index {idx}");
-            seen[idx as usize] = true;
-        }
+        data.map_triangles_in_range(
+            UVec2::ZERO,
+            UVec2::splat(planet.chunk_resolution - 2),
+            planet.chunk_resolution,
+            |idx, _| {
+                assert!(
+                    idx < stride,
+                    "triangle index {idx} exceeds triangles_per_chunk {stride}"
+                );
+                assert!(!seen[idx as usize], "duplicate triangle index {idx}");
+                seen[idx as usize] = true;
+                true
+            },
+        );
         assert!(seen.into_iter().all(|x| x));
     }
 
