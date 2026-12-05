@@ -19,8 +19,8 @@ use parry3d_f64::{
         details::NormalConstraints, ClosestPoints, Contact, ContactManifold,
         ContactManifoldsWorkspace, DefaultQueryDispatcher, NonlinearRigidMotion,
         PersistentQueryDispatcher, PointProjection, PointQuery, QueryDispatcher, Ray, RayCast,
-        RayIntersection, ShapeCastHit, ShapeCastOptions, ShapeDistance, ShapeIntersection,
-        TypedWorkspaceData, Unsupported, WorkspaceData,
+        RayIntersection, ShapeCastHit, ShapeCastOptions, ShapeCastStatus, ShapeDistance,
+        ShapeIntersection, TypedWorkspaceData, Unsupported, WorkspaceData,
     },
     shape::{CompositeShape, FeatureId, Shape, ShapeType, SubShapeId, Triangle, TypedShape},
     utils::PoseOpt,
@@ -28,6 +28,19 @@ use parry3d_f64::{
 
 use crate::cubemap::{Coords, Edge, Face};
 use crate::triangulation::should_flip_quad;
+
+/// Whether `triangle`'s axis-aligned bounding box overlaps `aabb`.
+#[inline]
+fn triangle_intersects_aabb(triangle: &Triangle, aabb: &Aabb) -> bool {
+    let mins = triangle.a.min(triangle.b).min(triangle.c);
+    let maxs = triangle.a.max(triangle.b).max(triangle.c);
+    mins.x <= aabb.maxs.x
+        && maxs.x >= aabb.mins.x
+        && mins.y <= aabb.maxs.y
+        && maxs.y >= aabb.mins.y
+        && mins.z <= aabb.maxs.z
+        && maxs.z >= aabb.mins.z
+}
 
 /// Convert a `parry` vector to the nalgebra type consumed by the `cubemap` module
 fn na3f32(v: Vector) -> na::Vector3<f32> {
@@ -231,15 +244,7 @@ impl Planet {
                 self.chunk_resolution,
                 &data.samples,
                 |index, triangle| {
-                    let mins = triangle.a.min(triangle.b).min(triangle.c);
-                    let maxs = triangle.a.max(triangle.b).max(triangle.c);
-                    if mins.x > aabb.maxs.x
-                        || maxs.x < aabb.mins.x
-                        || mins.y > aabb.maxs.y
-                        || maxs.y < aabb.mins.y
-                        || mins.z > aabb.maxs.z
-                        || maxs.z < aabb.mins.z
-                    {
+                    if !triangle_intersects_aabb(&triangle, aabb) {
                         return true;
                     }
                     f(&chunk_coords, slot, index, &triangle)
@@ -737,18 +742,23 @@ fn compute_toi(
     } else {
         (*pos12, vel12)
     };
-    let aabb = {
-        let start = other.compute_aabb(&pos_planet_other);
-        let end = start.transform_by(&Pose::from_translation(
+    let start_aabb = other.compute_aabb(&pos_planet_other);
+    let initial_aabb = {
+        let end = start_aabb.transform_by(&Pose::from_translation(
             options.max_time_of_impact * vel_in_planet,
         ));
-        start.merged(&end)
+        start_aabb.merged(&end)
     };
+    let mut swept_aabb = initial_aabb;
+    let mut options = options;
     let mut closest = None::<ShapeCastHit>;
     planet.map_elements_in_local_sphere(
-        &aabb.bounding_sphere(),
-        &aabb,
+        &initial_aabb.bounding_sphere(),
+        &initial_aabb,
         |_, slot, index, triangle| {
+            if !triangle_intersects_aabb(triangle, &swept_aabb) {
+                return true;
+            }
             let impact = if flipped {
                 dispatcher.cast_shapes(pos12, vel12, other, triangle, options)
             } else {
@@ -761,11 +771,17 @@ fn compute_toi(
                 } else {
                     impact.subshape1 = subshape;
                 }
-                closest = Some(match closest {
-                    None => impact,
-                    Some(x) if impact.time_of_impact < x.time_of_impact => impact,
-                    Some(x) => x,
-                });
+                if closest.is_none_or(|x| impact.time_of_impact < x.time_of_impact) {
+                    options.max_time_of_impact = impact.time_of_impact;
+                    let end = start_aabb.transform_by(&Pose::from_translation(
+                        options.max_time_of_impact * vel_in_planet,
+                    ));
+                    swept_aabb = start_aabb.merged(&end);
+                    closest = Some(impact);
+                    if impact.time_of_impact == 0.0 {
+                        return false;
+                    }
+                }
             }
             true
         },
@@ -787,23 +803,29 @@ fn compute_nonlinear_toi(
     // TODO after https://github.com/dimforge/parry/issues/8
     let dispatcher = DefaultQueryDispatcher;
     // TODO: Select chunks/triangles more conservatively, as discussed in compute_toi
-    let aabb = {
-        let start_pos = motion_planet.position_at_time(start_time).inverse()
-            * motion_other.position_at_time(start_time);
-        let end_pos = motion_planet.position_at_time(end_time).inverse()
-            * motion_other.position_at_time(end_time);
-        if motion_other.angvel == Vector::ZERO && motion_planet.angvel == Vector::ZERO {
-            let start = other.compute_aabb(&start_pos);
+    let start_pos = motion_planet.position_at_time(start_time).inverse()
+        * motion_other.position_at_time(start_time);
+    let pure_translation =
+        motion_other.angvel == Vector::ZERO && motion_planet.angvel == Vector::ZERO;
+    let start_aabb = pure_translation.then(|| other.compute_aabb(&start_pos));
+    let rot_bounds = (!pure_translation).then(|| {
+        let bs = other.compute_local_bounding_sphere();
+        let r = (bs.center() - motion_other.local_center).length() + bs.radius();
+        let c_start = start_pos * motion_other.local_center;
+        (r, c_start)
+    });
+    let compute_swept_aabb = |t_end: Real| -> Aabb {
+        let end_pos =
+            motion_planet.position_at_time(t_end).inverse() * motion_other.position_at_time(t_end);
+        if let Some(start) = start_aabb {
             let end = other.compute_aabb(&end_pos);
             start.merged(&end)
         } else {
             // Account for rotational sweep around `local_center` (and curved relative paths when
             // the planet itself is rotating).
-            let bs = other.compute_local_bounding_sphere();
-            let r = (bs.center() - motion_other.local_center).length() + bs.radius();
-            let c_start = start_pos * motion_other.local_center;
+            let (r, c_start) = rot_bounds.unwrap();
             let c_end = end_pos * motion_other.local_center;
-            let planet_theta = motion_planet.angvel.length() * (end_time - start_time).abs();
+            let planet_theta = motion_planet.angvel.length() * (t_end - start_time).abs();
             if planet_theta == 0.0 {
                 Aabb::new(c_start.min(c_end), c_start.max(c_end)).loosened(r)
             } else {
@@ -819,11 +841,17 @@ fn compute_nonlinear_toi(
             }
         }
     };
+    let initial_aabb = compute_swept_aabb(end_time);
+    let mut swept_aabb = initial_aabb;
+    let mut end_time = end_time;
     let mut closest = None::<ShapeCastHit>;
     planet.map_elements_in_local_sphere(
-        &aabb.bounding_sphere(),
-        &aabb,
+        &initial_aabb.bounding_sphere(),
+        &initial_aabb,
         |_, slot, index, triangle| {
+            if !triangle_intersects_aabb(triangle, &swept_aabb) {
+                return true;
+            }
             let impact = if flipped {
                 dispatcher.cast_shapes_nonlinear(
                     motion_other,
@@ -852,11 +880,29 @@ fn compute_nonlinear_toi(
                 } else {
                     impact.subshape1 = subshape;
                 }
-                closest = Some(match closest {
-                    None => impact,
-                    Some(x) if impact.time_of_impact < x.time_of_impact => impact,
-                    Some(x) => x,
-                });
+                let is_better = match closest {
+                    None => true,
+                    Some(x) if x.status == ShapeCastStatus::Failed => {
+                        impact.status != ShapeCastStatus::Failed
+                            || impact.time_of_impact < x.time_of_impact
+                    }
+                    Some(x) => {
+                        impact.status != ShapeCastStatus::Failed
+                            && impact.time_of_impact < x.time_of_impact
+                    }
+                };
+                if is_better {
+                    closest = Some(impact);
+                    if impact.status != ShapeCastStatus::Failed {
+                        if impact.time_of_impact < end_time {
+                            end_time = impact.time_of_impact;
+                            swept_aabb = compute_swept_aabb(end_time);
+                        }
+                        if impact.time_of_impact <= start_time {
+                            return false;
+                        }
+                    }
+                }
             }
             true
         },

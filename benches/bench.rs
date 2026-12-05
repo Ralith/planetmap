@@ -3,8 +3,8 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use parry3d_f64::{
     math::{Pose, Vector},
     query::{
-        ContactManifold, PersistentQueryDispatcher, PointQuery, QueryDispatcher, Ray, RayCast,
-        ShapeCastOptions,
+        ContactManifold, NonlinearRigidMotion, PersistentQueryDispatcher, PointQuery,
+        QueryDispatcher, Ray, RayCast, ShapeCastOptions,
     },
     shape::Ball,
 };
@@ -204,6 +204,49 @@ fn collision(c: &mut Criterion) {
             std::hint::black_box(
                 PlanetDispatcher
                     .cast_shapes(&pos, vel, &planet, &cast_ball, options)
+                    .unwrap(),
+            );
+        });
+    });
+
+    c.bench_function("cast shapes glancing", |b| {
+        let pos = Pose::translation(PLANET_RADIUS + 400.0, 500.0, 500.0);
+        let vel = Vector::new(-0.25, 1.0, 0.0).normalize();
+        let options = ShapeCastOptions {
+            max_time_of_impact: 3000.0,
+            stop_at_penetration: false,
+            ..Default::default()
+        };
+        b.iter(|| {
+            std::hint::black_box(
+                PlanetDispatcher
+                    .cast_shapes(&pos, vel, &planet, &cast_ball, options)
+                    .unwrap(),
+            );
+        });
+    });
+
+    c.bench_function("cast shapes nonlinear", |b| {
+        let nl_ball = Ball { radius: 2.0 };
+        let motion_planet = NonlinearRigidMotion::constant_position(Pose::identity());
+        let motion_ball = NonlinearRigidMotion {
+            start: Pose::translation(PLANET_RADIUS + 4.0, 500.0, 500.0),
+            local_center: Vector::ZERO,
+            linvel: Vector::new(-0.25, 1.0, 0.0).normalize() * 10.0,
+            angvel: Vector::new(0.0, 0.0, 0.1),
+        };
+        b.iter(|| {
+            std::hint::black_box(
+                PlanetDispatcher
+                    .cast_shapes_nonlinear(
+                        &motion_planet,
+                        &planet,
+                        &motion_ball,
+                        &nl_ball,
+                        0.0,
+                        5.0,
+                        true,
+                    )
                     .unwrap(),
             );
         });
