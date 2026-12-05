@@ -22,7 +22,10 @@ use parry3d_f64::{
         RayIntersection, ShapeCastHit, ShapeCastOptions, ShapeCastStatus, ShapeDistance,
         ShapeIntersection, TypedWorkspaceData, Unsupported, WorkspaceData,
     },
-    shape::{CompositeShape, FeatureId, Shape, ShapeType, SubShapeId, Triangle, TypedShape},
+    shape::{
+        CompositeShape, FeatureId, Shape, ShapeType, SubShapeId, Triangle, TrianglePseudoNormals,
+        TypedShape,
+    },
     utils::PoseOpt,
 };
 
@@ -214,6 +217,17 @@ impl Planet {
         aabb: &Aabb,
         mut f: impl FnMut(&Coords, u32, u32, &Triangle) -> bool,
     ) {
+        self.map_elements_in_local_sphere_with_data(bounds, aabb, |data, slot, index, triangle| {
+            f(&data.header.coords, slot, index, triangle)
+        });
+    }
+
+    fn map_elements_in_local_sphere_with_data(
+        &self,
+        bounds: &BoundingSphere,
+        aabb: &Aabb,
+        mut f: impl FnMut(&ChunkData, u32, u32, &Triangle) -> bool,
+    ) {
         let dir = bounds.center();
         let distance = dir.length();
         if self.max_radius() + bounds.radius() < distance
@@ -247,7 +261,7 @@ impl Planet {
                     if !triangle_intersects_aabb(&triangle, aabb) {
                         return true;
                     }
-                    f(&chunk_coords, slot, index, &triangle)
+                    f(&data, slot, index, &triangle)
                 },
             )
         };
@@ -1100,65 +1114,84 @@ fn compute_manifolds<ManifoldData, ContactData>(
         .loosened(prediction);
     let aabb = other.compute_aabb(&pos_planet_other).loosened(prediction);
     let mut old_manifolds = std::mem::take(manifolds);
-    planet.map_elements_in_local_sphere(&bounds, &aabb, |&coords, slot, index, triangle| {
-        let tri_state = match workspace.state.entry((coords, index)) {
-            hash_map::Entry::Occupied(e) => {
-                let tri_state = e.into_mut();
+    planet.map_elements_in_local_sphere_with_data(
+        &bounds,
+        &aabb,
+        |chunk, slot, index, triangle| {
+            let coords = chunk.header.coords;
+            let tri_state = match workspace.state.entry((coords, index)) {
+                hash_map::Entry::Occupied(e) => {
+                    let tri_state = e.into_mut();
 
-                let mut manifold = old_manifolds[tri_state.manifold_index].take();
-                let subshape = planet.subshape_id(slot, index);
-                if flipped {
-                    manifold.subshape2 = subshape;
-                } else {
-                    manifold.subshape1 = subshape;
+                    let mut manifold = old_manifolds[tri_state.manifold_index].take();
+                    let subshape = planet.subshape_id(slot, index);
+                    if flipped {
+                        manifold.subshape2 = subshape;
+                    } else {
+                        manifold.subshape1 = subshape;
+                    }
+                    tri_state.manifold_index = manifolds.len();
+                    tri_state.phase = phase;
+                    manifolds.push(manifold);
+
+                    tri_state
                 }
-                tri_state.manifold_index = manifolds.len();
-                tri_state.phase = phase;
-                manifolds.push(manifold);
+                hash_map::Entry::Vacant(e) => {
+                    let tri_state = TriangleState {
+                        manifold_index: manifolds.len(),
+                        phase,
+                    };
 
-                tri_state
+                    let subshape = planet.subshape_id(slot, index);
+                    // `other`'s subshape is 0 because only composite shapes have subshapes, and those
+                    // take the `compute_manifolds_vs_composite` path. TODO: Supporting other shapes
+                    // with subshapes (height fields, voxels) would mean dispatching through
+                    // `contact_manifolds` so that `other` can report its own subshape IDs.
+                    let (subshape1, subshape2) = if flipped {
+                        (0, subshape)
+                    } else {
+                        (subshape, 0)
+                    };
+                    manifolds.push(ContactManifold::with_data(
+                        subshape1,
+                        subshape2,
+                        ManifoldData::default(),
+                    ));
+
+                    e.insert(tri_state)
+                }
+            };
+
+            let manifold = &mut manifolds[tri_state.manifold_index];
+            let tri_constraints = planet.triangle_pseudo_normals(chunk, index, triangle);
+            let tri_constraints = tri_constraints
+                .as_ref()
+                .map(|c| c as &dyn NormalConstraints);
+
+            if flipped {
+                let _ = dispatcher.contact_manifold_convex_convex(
+                    pos12,
+                    other,
+                    triangle,
+                    None,
+                    tri_constraints,
+                    prediction,
+                    manifold,
+                );
+            } else {
+                let _ = dispatcher.contact_manifold_convex_convex(
+                    pos12,
+                    triangle,
+                    other,
+                    tri_constraints,
+                    None,
+                    prediction,
+                    manifold,
+                );
             }
-            hash_map::Entry::Vacant(e) => {
-                let tri_state = TriangleState {
-                    manifold_index: manifolds.len(),
-                    phase,
-                };
-
-                let subshape = planet.subshape_id(slot, index);
-                // `other`'s subshape is 0 because only composite shapes have subshapes, and those
-                // take the `compute_manifolds_vs_composite` path. TODO: Supporting other shapes
-                // with subshapes (height fields, voxels) would mean dispatching through
-                // `contact_manifolds` so that `other` can report its own subshape IDs.
-                let (subshape1, subshape2) = if flipped {
-                    (0, subshape)
-                } else {
-                    (subshape, 0)
-                };
-                manifolds.push(ContactManifold::with_data(
-                    subshape1,
-                    subshape2,
-                    ManifoldData::default(),
-                ));
-
-                e.insert(tri_state)
-            }
-        };
-
-        let manifold = &mut manifolds[tri_state.manifold_index];
-
-        // TODO: Supply `NormalConstraints` for internal quad/triangle edges to avoid ghost
-        // collisions when sliding across seams.
-        if flipped {
-            let _ = dispatcher.contact_manifold_convex_convex(
-                pos12, other, triangle, None, None, prediction, manifold,
-            );
-        } else {
-            let _ = dispatcher.contact_manifold_convex_convex(
-                pos12, triangle, other, None, None, prediction, manifold,
-            );
-        }
-        true
-    });
+            true
+        },
+    );
 
     workspace.state.retain(|_, x| x.phase == phase);
 }
@@ -1225,89 +1258,99 @@ fn compute_manifolds_vs_composite<ManifoldData, ContactData>(
         .transform_by(&pos_planet_other)
         .loosened(prediction);
     let mut old_manifolds = std::mem::take(manifolds);
-    planet.map_elements_in_local_sphere(&bounds, &aabb, |&coords, slot, index, triangle| {
-        let tri_aabb = triangle
-            .compute_aabb(&pos_other_planet)
-            .loosened(prediction);
+    planet.map_elements_in_local_sphere_with_data(
+        &bounds,
+        &aabb,
+        |chunk, slot, index, triangle| {
+            let coords = chunk.header.coords;
+            let tri_aabb = triangle
+                .compute_aabb(&pos_other_planet)
+                .loosened(prediction);
+            let mut tri_constraints_slot = None;
 
-        for composite_subshape in bvh.intersect_aabb(&tri_aabb) {
-            other.map_part_at(
-                composite_subshape,
-                &mut |composite_part_pos, composite_part_shape, normal_constraints| {
-                    let key = CompositeKey {
-                        chunk_coords: coords,
-                        triangle: index,
-                        composite_subshape,
-                    };
-                    // TODO: Dedup wrt. convex case
-                    let tri_state = match workspace.state.entry(key) {
-                        hash_map::Entry::Occupied(e) => {
-                            let tri_state = e.into_mut();
+            for composite_subshape in bvh.intersect_aabb(&tri_aabb) {
+                let tri_constraints = tri_constraints_slot
+                    .get_or_insert_with(|| planet.triangle_pseudo_normals(chunk, index, triangle))
+                    .as_ref()
+                    .map(|c| c as &dyn NormalConstraints);
+                other.map_part_at(
+                    composite_subshape,
+                    &mut |composite_part_pos, composite_part_shape, normal_constraints| {
+                        let key = CompositeKey {
+                            chunk_coords: coords,
+                            triangle: index,
+                            composite_subshape,
+                        };
+                        // TODO: Dedup wrt. convex case
+                        let tri_state = match workspace.state.entry(key) {
+                            hash_map::Entry::Occupied(e) => {
+                                let tri_state = e.into_mut();
 
-                            let mut manifold = old_manifolds[tri_state.manifold_index].take();
-                            let subshape = planet.subshape_id(slot, index);
-                            if flipped {
-                                manifold.subshape2 = subshape;
-                            } else {
-                                manifold.subshape1 = subshape;
+                                let mut manifold = old_manifolds[tri_state.manifold_index].take();
+                                let subshape = planet.subshape_id(slot, index);
+                                if flipped {
+                                    manifold.subshape2 = subshape;
+                                } else {
+                                    manifold.subshape1 = subshape;
+                                }
+                                tri_state.manifold_index = manifolds.len();
+                                tri_state.phase = phase;
+                                manifolds.push(manifold);
+
+                                tri_state
                             }
-                            tri_state.manifold_index = manifolds.len();
-                            tri_state.phase = phase;
-                            manifolds.push(manifold);
+                            hash_map::Entry::Vacant(e) => {
+                                let mut manifold = ContactManifold::new();
+                                let subshape = planet.subshape_id(slot, index);
+                                if flipped {
+                                    manifold.subshape1 = composite_subshape;
+                                    manifold.subshape2 = subshape;
+                                    manifold.set_subshape_pos1(composite_part_pos.copied());
+                                } else {
+                                    manifold.subshape1 = subshape;
+                                    manifold.subshape2 = composite_subshape;
+                                    manifold.set_subshape_pos2(composite_part_pos.copied());
+                                };
 
-                            tri_state
+                                let tri_state = TriangleState {
+                                    manifold_index: manifolds.len(),
+                                    phase,
+                                };
+                                manifolds.push(manifold);
+                                e.insert(tri_state)
+                            }
+                        };
+
+                        let manifold = &mut manifolds[tri_state.manifold_index];
+
+                        if flipped {
+                            let _ = dispatcher.contact_manifold_convex_convex(
+                                &composite_part_pos.inv_mul(pos12),
+                                composite_part_shape,
+                                triangle,
+                                normal_constraints,
+                                tri_constraints,
+                                prediction,
+                                manifold,
+                            );
+                        } else {
+                            let _ = dispatcher.contact_manifold_convex_convex(
+                                &composite_part_pos.prepend_to(pos12),
+                                triangle,
+                                composite_part_shape,
+                                tri_constraints,
+                                normal_constraints,
+                                prediction,
+                                manifold,
+                            );
                         }
-                        hash_map::Entry::Vacant(e) => {
-                            let mut manifold = ContactManifold::new();
-                            let subshape = planet.subshape_id(slot, index);
-                            if flipped {
-                                manifold.subshape1 = composite_subshape;
-                                manifold.subshape2 = subshape;
-                                manifold.set_subshape_pos1(composite_part_pos.copied());
-                            } else {
-                                manifold.subshape1 = subshape;
-                                manifold.subshape2 = composite_subshape;
-                                manifold.set_subshape_pos2(composite_part_pos.copied());
-                            };
+                    },
+                );
+            }
 
-                            let tri_state = TriangleState {
-                                manifold_index: manifolds.len(),
-                                phase,
-                            };
-                            manifolds.push(manifold);
-                            e.insert(tri_state)
-                        }
-                    };
-
-                    let manifold = &mut manifolds[tri_state.manifold_index];
-
-                    if flipped {
-                        let _ = dispatcher.contact_manifold_convex_convex(
-                            &composite_part_pos.inv_mul(pos12),
-                            composite_part_shape,
-                            triangle,
-                            normal_constraints,
-                            None,
-                            prediction,
-                            manifold,
-                        );
-                    } else {
-                        let _ = dispatcher.contact_manifold_convex_convex(
-                            &composite_part_pos.prepend_to(pos12),
-                            triangle,
-                            composite_part_shape,
-                            None,
-                            normal_constraints,
-                            prediction,
-                            manifold,
-                        );
-                    }
-                },
-            );
-        }
-
-        true
-    });
+            true
+        },
+    );
 
     workspace.state.retain(|_, x| x.phase == phase);
 }
@@ -1622,6 +1665,146 @@ impl DisplacedQuad {
         } else {
             [Triangle::new(p0, p1, p3), Triangle::new(p3, p2, p0)]
         }
+    }
+}
+
+#[inline]
+fn displaced_vertex(chunk: &ChunkData, radius: f64, chunk_res: u32, vx: u32, vy: u32) -> Vector {
+    let inv_quad_res = 1.0 / f64::from(chunk_res - 1);
+    let dir = chunk.header.patch.get(&Vec2::new(
+        f64::from(vx) * inv_quad_res,
+        f64::from(vy) * inv_quad_res,
+    ));
+    let displacement = chunk.samples[(vy * chunk_res + vx) as usize];
+    dir.normalize() * (radius + f64::from(displacement))
+}
+
+impl Planet {
+    /// Compute [`TrianglePseudoNormals`] for a terrain triangle from its adjacent triangles so
+    /// flat and concave internal seams do not cause ghost collisions.
+    fn triangle_pseudo_normals(
+        &self,
+        chunk: &ChunkData,
+        index: u32,
+        triangle: &Triangle,
+    ) -> Option<TrianglePseudoNormals> {
+        let face = triangle.normal()?;
+        let chunk_res = self.chunk_resolution;
+        let quad_res = chunk_res - 1;
+        let quad_idx = index >> 1;
+        let tri_in_quad = (index & 1) as usize;
+        let qx = quad_idx % quad_res;
+        let qy = quad_idx / quad_res;
+
+        let flip = should_flip_quad(&chunk.samples, chunk_res, qx, qy);
+
+        // Directed CCW edges `(v0, v1)` of `triangle` and the grid-local coordinates of the
+        // diagonal neighbor's opposite vertex.
+        let (diag_v0, diag_v1, diag_opp_xy, edge_specs) = match (flip, tri_in_quad) {
+            // Triangle::new(p0, p1, p3)
+            (false, 0) => (
+                triangle.c,
+                triangle.a,
+                (qx, qy + 1),
+                [
+                    (triangle.a, triangle.b, Edge::Ny),
+                    (triangle.b, triangle.c, Edge::Px),
+                ],
+            ),
+            // Triangle::new(p3, p2, p0)
+            (false, 1) => (
+                triangle.c,
+                triangle.a,
+                (qx + 1, qy),
+                [
+                    (triangle.a, triangle.b, Edge::Py),
+                    (triangle.b, triangle.c, Edge::Nx),
+                ],
+            ),
+            // Triangle::new(p0, p1, p2)
+            (true, 0) => (
+                triangle.b,
+                triangle.c,
+                (qx + 1, qy + 1),
+                [
+                    (triangle.a, triangle.b, Edge::Ny),
+                    (triangle.c, triangle.a, Edge::Nx),
+                ],
+            ),
+            // Triangle::new(p1, p3, p2)
+            (true, 1) => (
+                triangle.c,
+                triangle.a,
+                (qx, qy),
+                [
+                    (triangle.a, triangle.b, Edge::Px),
+                    (triangle.b, triangle.c, Edge::Py),
+                ],
+            ),
+            _ => unreachable!(),
+        };
+
+        let edge_pn = |v0: Vector, v1: Vector, v_opp: Vector| -> Vector {
+            if (v_opp - v0).dot(face) >= 0.0 {
+                // Flat or concave seam: clamp contact normal to the triangle's face normal.
+                face
+            } else {
+                // Convex ridge/rim: bisect face and neighbor normals.
+                let n_adj = (v0 - v1).cross(v_opp - v1).try_normalize().unwrap_or(face);
+                (face + n_adj).try_normalize().unwrap_or(face)
+            }
+        };
+
+        let mut grid_pns = [face; 2];
+        for (slot, (v0, v1, edge)) in grid_pns.iter_mut().zip(edge_specs) {
+            let Some(v_opp) = self.intra_chunk_neighbor_opp(chunk, qx, qy, edge) else {
+                // Chunk-border edge: inter-chunk constraints are not yet computed, so leave this
+                // triangle unconstrained rather than clamping convex border rims.
+                return None;
+            };
+            *slot = edge_pn(v0, v1, v_opp);
+        }
+
+        let diag_opp =
+            displaced_vertex(chunk, self.radius, chunk_res, diag_opp_xy.0, diag_opp_xy.1);
+        let diag_pn = edge_pn(diag_v0, diag_v1, diag_opp);
+
+        Some(TrianglePseudoNormals {
+            face,
+            edges: [diag_pn, grid_pns[0], grid_pns[1]],
+            two_sided: false,
+        })
+    }
+
+    /// Return the opposite vertex of the adjacent triangle sharing `edge` of quad `(qx, qy)`
+    /// within the same chunk, or `None` if `edge` lies on the chunk boundary.
+    fn intra_chunk_neighbor_opp(
+        &self,
+        chunk: &ChunkData,
+        qx: u32,
+        qy: u32,
+        edge: Edge,
+    ) -> Option<Vector> {
+        let chunk_res = self.chunk_resolution;
+        let quad_res = chunk_res - 1;
+        let (nx, ny, shared_on_neighbor) = match edge {
+            Edge::Nx => (qx.checked_sub(1)?, qy, Edge::Px),
+            Edge::Ny => (qx, qy.checked_sub(1)?, Edge::Py),
+            Edge::Px => ((qx + 1 < quad_res).then_some(qx + 1)?, qy, Edge::Nx),
+            Edge::Py => (qx, (qy + 1 < quad_res).then_some(qy + 1)?, Edge::Ny),
+        };
+        let n_flip = should_flip_quad(&chunk.samples, chunk_res, nx, ny);
+        let (vx, vy) = match (shared_on_neighbor, n_flip) {
+            (Edge::Ny, false) => (nx + 1, ny + 1),
+            (Edge::Ny, true) => (nx, ny + 1),
+            (Edge::Py, false) => (nx, ny),
+            (Edge::Py, true) => (nx + 1, ny),
+            (Edge::Nx, false) => (nx + 1, ny + 1),
+            (Edge::Nx, true) => (nx + 1, ny),
+            (Edge::Px, false) => (nx, ny),
+            (Edge::Px, true) => (nx, ny + 1),
+        };
+        Some(displaced_vertex(chunk, self.radius, chunk_res, vx, vy))
     }
 }
 
@@ -2021,6 +2204,67 @@ mod tests {
         let high_pt = Vector::new(0.0, 0.0, RADIUS + 100_000.0);
         let (high_proj, _) = planet.project_local_point_and_get_feature(high_pt);
         assert!(high_proj.point.distance(high_pt) < 100_100.0);
+    }
+
+    #[test]
+    fn no_ghost_normals_on_intra_chunk_seams() {
+        const PLANET_RADIUS: f64 = 6371e3;
+        let planet = Planet::new(
+            Arc::new(FlatTerrain::new(2u32.pow(12), 17)),
+            32,
+            PLANET_RADIUS,
+        );
+        let coords = Coords {
+            x: 2048,
+            y: 2048,
+            face: Face::Pz,
+        };
+        let patch = Patch::new(&coords, 2u32.pow(12));
+
+        // Pick an interior quad edge (between quads (4, 4) and (5, 4)) and the diagonal seam
+        // inside quad (4, 4). Place a ball slightly past each seam so it penetrates the adjacent
+        // triangle's edge while resting on a flat surface.
+        let edge_pt = patch.get(&Vec2::new(5.0 / 16.0, 4.5 / 16.0)).normalize() * PLANET_RADIUS;
+        let diag_pt = patch.get(&Vec2::new(4.5 / 16.0, 4.5 / 16.0)).normalize() * PLANET_RADIUS;
+        let tangent = Vector::X;
+        let ball = Ball { radius: 1.0 };
+
+        for seam_pt in [edge_pt, diag_pt] {
+            let radial = seam_pt.normalize();
+            let center = seam_pt + radial * 0.95 + tangent * 0.2;
+            let mut manifolds = Vec::<ContactManifold<(), ()>>::new();
+            let mut workspace = None;
+            PlanetDispatcher
+                .contact_manifolds(
+                    &Pose::translation(center.x, center.y, center.z),
+                    &planet,
+                    &ball,
+                    0.0,
+                    &mut manifolds,
+                    &mut workspace,
+                )
+                .unwrap();
+
+            let active: Vec<_> = manifolds
+                .iter()
+                .filter(|m| !m.contacts().is_empty())
+                .collect();
+            assert!(
+                !active.is_empty(),
+                "expected contacts near seam at {seam_pt:?}"
+            );
+            for m in active {
+                // On a flat sphere, every contact normal should be nearly radial (no ~12 deg
+                // horizontal ghost kick from the adjacent triangle's edge).
+                let alignment = m.local_n1.dot(radial);
+                assert!(
+                    alignment > 0.9999,
+                    "ghost collision normal {:?} tilted away from radial {:?} (dot={alignment})",
+                    m.local_n1,
+                    radial
+                );
+            }
+        }
     }
 
     #[test]
