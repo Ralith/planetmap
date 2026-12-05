@@ -97,9 +97,14 @@ pub fn should_flip_quad<T: Copy + Into<f64>>(
 ///
 /// # Panics
 ///
-/// Panics if `resolution < 2` or `heights.len() < (resolution as usize) * (resolution as usize)`.
-pub fn adaptive_grid_indices<T: Copy + Into<f64>>(heights: &[T], resolution: u32) -> Vec<u32> {
+/// Panics if `resolution < 2`, `resolution > 256` (whose vertices exceed `u16::MAX`), or
+/// `heights.len() < (resolution as usize) * (resolution as usize)`.
+pub fn adaptive_grid_indices<T: Copy + Into<f64>>(heights: &[T], resolution: u32) -> Vec<u16> {
     assert!(resolution >= 2, "resolution must be at least 2");
+    assert!(
+        resolution <= 256,
+        "resolution {resolution} exceeds maximum 256 for u16 indices"
+    );
     let stride = resolution as usize;
     assert!(
         heights.len() >= stride * stride,
@@ -112,9 +117,9 @@ pub fn adaptive_grid_indices<T: Copy + Into<f64>>(heights: &[T], resolution: u32
 
     for y in 0..quad_count {
         for x in 0..quad_count {
-            let p0 = y * resolution + x;
+            let p0 = (y * resolution + x) as u16;
             let p1 = p0 + 1;
-            let p2 = p0 + resolution;
+            let p2 = p0 + resolution as u16;
             let p3 = p2 + 1;
             if should_flip_quad(heights, resolution, x, y) {
                 indices.extend_from_slice(&[p0, p1, p2, p1, p3, p2]);
@@ -264,9 +269,9 @@ mod tests {
         let mut offset = 0;
         for y in 0..quad_count {
             for x in 0..quad_count {
-                let p0 = y * RES + x;
+                let p0 = (y * RES + x) as u16;
                 let p1 = p0 + 1;
-                let p2 = p0 + RES;
+                let p2 = p0 + RES as u16;
                 let p3 = p2 + 1;
                 let expected = if should_flip_quad(&heights, RES, x, y) {
                     [p0, p1, p2, p1, p3, p2]
