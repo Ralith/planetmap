@@ -693,7 +693,7 @@ where
             return Ok(());
         }
         if let Some(p2) = g2.as_shape::<Planet>() {
-            if let Some(composite) = g2.as_composite_shape() {
+            if let Some(composite) = g1.as_composite_shape() {
                 compute_manifolds_vs_composite(
                     &pos12.inverse(),
                     pos12,
@@ -1524,6 +1524,59 @@ mod tests {
         assert!(mesh_first.intersecting);
         assert_eq!(mesh_first.subshape1, 1);
         assert!(mesh_first.subshape2 < planet.triangles_per_chunk() * 32);
+    }
+
+    #[test]
+    fn contact_manifolds_vs_composite_both_orders() {
+        const PLANET_RADIUS: f64 = 6371e3;
+        let planet = Planet::new(
+            Arc::new(FlatTerrain::new(2u32.pow(12), 17)),
+            32,
+            PLANET_RADIUS,
+        );
+        let mesh = TriMesh::new(
+            vec![
+                Vector::new(PLANET_RADIUS - 1.0, -5.0, -5.0),
+                Vector::new(PLANET_RADIUS - 1.0, 5.0, -5.0),
+                Vector::new(PLANET_RADIUS + 1.0, 0.0, 5.0),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+
+        let mut manifolds_p1 = Vec::<ContactManifold<(), ()>>::new();
+        let mut ws_p1 = None;
+        PlanetDispatcher
+            .contact_manifolds(
+                &Pose::identity(),
+                &planet,
+                &mesh,
+                0.0,
+                &mut manifolds_p1,
+                &mut ws_p1,
+            )
+            .unwrap();
+        let contacts_p1: usize = manifolds_p1.iter().map(|m| m.contacts().len()).sum();
+        assert!(contacts_p1 > 0);
+
+        let mut manifolds_p2 = Vec::<ContactManifold<(), ()>>::new();
+        let mut ws_p2 = None;
+        PlanetDispatcher
+            .contact_manifolds(
+                &Pose::identity(),
+                &mesh,
+                &planet,
+                0.0,
+                &mut manifolds_p2,
+                &mut ws_p2,
+            )
+            .unwrap();
+        let contacts_p2: usize = manifolds_p2.iter().map(|m| m.contacts().len()).sum();
+        assert!(contacts_p2 > 0);
+        for m in manifolds_p2.iter().filter(|m| !m.contacts().is_empty()) {
+            assert_eq!(m.subshape1, 0);
+            assert!(m.subshape2 < planet.triangles_per_chunk() * 32);
+        }
     }
 
     #[test]
