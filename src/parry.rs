@@ -653,9 +653,32 @@ fn compute_nonlinear_toi(
             * motion_other.position_at_time(start_time);
         let end_pos = motion_planet.position_at_time(end_time).inverse()
             * motion_other.position_at_time(end_time);
-        let start = other.compute_aabb(&start_pos);
-        let end = other.compute_aabb(&end_pos);
-        start.merged(&end)
+        if motion_other.angvel == Vector::ZERO && motion_planet.angvel == Vector::ZERO {
+            let start = other.compute_aabb(&start_pos);
+            let end = other.compute_aabb(&end_pos);
+            start.merged(&end)
+        } else {
+            // Account for rotational sweep around `local_center` (and curved relative paths when
+            // the planet itself is rotating).
+            let bs = other.compute_local_bounding_sphere();
+            let r = (bs.center() - motion_other.local_center).length() + bs.radius();
+            let c_start = start_pos * motion_other.local_center;
+            let c_end = end_pos * motion_other.local_center;
+            let planet_theta = motion_planet.angvel.length() * (end_time - start_time).abs();
+            if planet_theta == 0.0 {
+                Aabb::new(c_start.min(c_end), c_start.max(c_end)).loosened(r)
+            } else {
+                let d_max = (c_start - motion_planet.local_center)
+                    .length()
+                    .max((c_end - motion_planet.local_center).length());
+                if planet_theta >= std::f64::consts::PI {
+                    Aabb::from_half_extents(motion_planet.local_center, Vector::splat(d_max + r))
+                } else {
+                    let arc_pad = 2.0 * d_max * (0.25 * planet_theta).sin();
+                    Aabb::new(c_start.min(c_end), c_start.max(c_end)).loosened(r + arc_pad)
+                }
+            }
+        }
     };
     let mut closest = None::<ShapeCastHit>;
     planet.map_elements_in_local_sphere(
@@ -1310,7 +1333,7 @@ mod tests {
     use parry3d_f64::{
         math::Rotation,
         query::ShapeCastStatus,
-        shape::{Ball, TriMesh},
+        shape::{Ball, Cuboid, TriMesh},
     };
 
     use crate::cubemap::Face;
@@ -1973,6 +1996,28 @@ mod tests {
         assert_relative_eq!(toi.normal2, Vector::X);
         assert_eq!(toi.subshape1, 0);
         assert!(toi.subshape2 < planet.triangles_per_chunk() * 32);
+
+        // Rotating cuboid: horizontal at t=0 and t=1 (above the surface at both endpoints),
+        // sweeping vertically into the surface at t=0.5.
+        let beam = Cuboid::new(Vector::new(0.2, 5.0, 0.2));
+        let toi = PlanetDispatcher
+            .cast_shapes_nonlinear(
+                &NonlinearRigidMotion::constant_position(Pose::identity()),
+                &planet,
+                &NonlinearRigidMotion {
+                    start: Pose::translation(PLANET_RADIUS + 2.0, 0.0, 0.0),
+                    local_center: Vector::ZERO,
+                    linvel: Vector::ZERO,
+                    angvel: Vector::new(0.0, 0.0, std::f64::consts::PI),
+                },
+                &beam,
+                0.0,
+                1.0,
+                true,
+            )
+            .unwrap()
+            .expect("rotating beam should hit planet");
+        assert!(toi.time_of_impact > 0.0 && toi.time_of_impact < 0.5);
     }
 
     #[test]
