@@ -1,4 +1,4 @@
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::ops::{Index, IndexMut};
 
 use slab::Slab;
@@ -11,16 +11,15 @@ struct Slot {
     bounds: SubdivisionBounds,
     /// Whether the slot is ready for reading
     ready: bool,
-    /// Whether this chunk or its descendants are rendered in `in_frame`
-    renderable: bool,
     /// Sequence number of the most recent frame this slot was visited in, or 0 if never visited
-    in_frame: u64,
+    in_frame: u32,
+    /// Sequence number of the most recent view walk in which this slot was rendered (`walk_id`)
+    /// or subdivided (`walk_id + 1`), or 0 if never visited
+    rendered_in_walk: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Maximum depth of quad-tree traversal
-    pub max_depth: u8,
     /// Upper bound for `Neighborhood` fields
     ///
     /// Should be set to the base 2 logarithm of the number of quads along the edge of a chunk to
@@ -31,27 +30,117 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            max_depth: 12,
             max_neighbor_delta: u8::MAX,
         }
     }
 }
 
-impl Config {
-    /// Number of slots needed by this config to represent maximum detail for a single worst-case
-    /// viewpoint at or above the unit sphere's surface
-    pub fn slots_needed(&self) -> usize {
-        // Upper bound derived from `needs_subdivision`: for depth >= 4, the warp-compensated
-        // subdivision ellipse has constant area in cubemap space and encloses at most 17 chunk
-        // centers per depth (17 * 4 = 68 children per level) across all viewpoints and lattice
-        // alignments on the unit sphere.
-        match self.max_depth {
-            0 => 6,
-            1 => 26,
-            2 => 78,
-            3 => 138,
-            d => 186 + 68 * (d as usize - 4),
+/// Geometry of a [`View`], determining which chunks are selected
+#[derive(Debug, Copy, Clone)]
+#[non_exhaustive]
+pub enum ViewKind {
+    /// Perspective camera at `origin`, scaled such that points on the unit sphere's surface are
+    /// 1.0 units from the origin.
+    ///
+    /// Covers the entire sphere, subdividing chunks near `origin` up to the view's maximum depth.
+    Perspective { origin: na::Point3<f64> },
+    /// Uniform-depth region covering a spherical cap centered on `direction` with angular radius
+    /// `half_angle` (in radians).
+    ///
+    /// Chunks outside the cap are culled and neither rendered nor transferred.
+    SphericalCap {
+        direction: na::Unit<na::Vector3<f64>>,
+        half_angle: f64,
+    },
+}
+
+/// Number of slots needed to represent maximum detail for a single worst-case perspective
+/// viewpoint at or above the unit sphere's surface
+pub fn perspective_slots_needed(max_depth: u8) -> usize {
+    // Upper bound derived from `needs_subdivision`: for depth >= 4, the warp-compensated
+    // subdivision ellipse has constant area in cubemap space and encloses at most 17 chunk
+    // centers per depth (17 * 4 = 68 children per level) across all viewpoints and lattice
+    // alignments on the unit sphere.
+    match max_depth {
+        0 => 6,
+        1 => 26,
+        2 => 78,
+        3 => 138,
+        d => 186 + 68 * (d as usize - 4),
+    }
+}
+
+/// Upper bound on the bounding-cap angular radius (in radians) of any chunk at `depth`.
+#[inline]
+fn max_chunk_radius(depth: u8) -> f64 {
+    // Upper bound on `2^depth * r_max(depth)` for chunk bounding-cap radii; approaches
+    // `sqrt(2/3) * dwarp(1) ≈ 1.434316` near cube corners.
+    const MAX_RADIUS_SCALE: f64 = 1.435;
+    // Exact bounding-cap radius of a depth-0 root face: acos(1 / sqrt(3)).
+    const ROOT_RADIUS: f64 = 0.955_316_618_124_509_3;
+    (MAX_RADIUS_SCALE * 2.0_f64.powi(-i32::from(depth))).min(ROOT_RADIUS)
+}
+
+/// Upper bound on the number of slots needed for a single [`ViewKind::SphericalCap`] view with the
+/// given `half_angle` (in radians) and `max_depth`, independent of direction.
+pub fn spherical_cap_slots_needed(half_angle: f64, max_depth: u8) -> usize {
+    if half_angle < 0.0 || half_angle.is_nan() {
+        return 0;
+    }
+
+    // Minimum surface area element `dwarp(u) * dwarp(v) / (warp(u)^2 + warp(v)^2 + 1)^(3/2)` on
+    // [-1, 1]^2, attained at face edge midpoints (±1, 0) and (0, ±1) where it equals ~0.4630495.
+    const MIN_AREA_FACTOR: f64 = 0.463049;
+
+    let mut total_slots = 0usize;
+    for d in 0..=max_depth {
+        let level_cap = 6usize.checked_shl(2 * u32::from(d)).unwrap_or(usize::MAX);
+        let r_max = max_chunk_radius(d);
+        // Every point of every visited chunk lies within `half_angle + 2 * r_max` of the cap
+        // direction by the triangle inequality, so their disjoint areas pack inside that cap.
+        let bound_angle = half_angle + 2.0 * r_max;
+        let level_slots = if bound_angle >= std::f64::consts::PI {
+            level_cap
+        } else {
+            let sin_half = (0.5 * bound_angle).sin();
+            let cap_area = 4.0 * std::f64::consts::PI * sin_half * sin_half;
+            let min_chunk_area = MIN_AREA_FACTOR * 4.0_f64.powi(1 - i32::from(d));
+            let count = (cap_area / min_chunk_area).ceil();
+            if count >= usize::MAX as f64 {
+                level_cap
+            } else {
+                (count as usize).min(level_cap)
+            }
+        };
+        total_slots = total_slots.saturating_add(level_slots);
+    }
+    total_slots
+}
+
+/// Renderable chunk list for a single view
+#[derive(Debug, Default, Clone)]
+pub struct View {
+    render: Vec<(Chunk, Neighborhood, u32)>,
+}
+
+impl View {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a `View` with preallocated capacity for `slots` renderable chunks
+    pub fn with_capacity(slots: usize) -> Self {
+        Self {
+            render: Vec::with_capacity(slots),
         }
+    }
+
+    /// Chunks that can be rendered immediately, with their LoD neighborhood and slot index
+    ///
+    /// Returned slot indices remain valid to read until the next [`Manager::update`].
+    #[inline]
+    pub fn renderable(&self) -> &[(Chunk, Neighborhood, u32)] {
+        &self.render
     }
 }
 
@@ -59,10 +148,13 @@ impl Config {
 pub struct Manager {
     chunks: Slab<Slot>,
     index: HashMap<Chunk, u32>,
+    /// Deduplication set for transfer requests when multiple views are updated in a single pass
+    requested: HashSet<Chunk>,
     config: Config,
     /// Frame counter used to update `Slot.in_frame` (1-indexed so 0 represents "never visited")
-    frame: u64,
-    render: Vec<(Chunk, Neighborhood, u32)>,
+    frame: u32,
+    /// Per-view walk counter used to update `Slot.rendered_in_walk` (2-indexed, step 2)
+    walk: u32,
 }
 
 impl Manager {
@@ -71,52 +163,27 @@ impl Manager {
         Self {
             chunks: Slab::with_capacity(slots),
             index: HashMap::with_capacity(slots),
+            requested: HashSet::new(),
             config,
             frame: 1,
-            render: Vec::with_capacity(slots),
+            walk: 2,
         }
     }
 
-    /// Compute slots to render for a given set of viewpoints, and to load for improved detail in
-    /// future passes.
+    /// Begin an update pass to compute renderable chunks for one or more [`View`]s, and to collect
+    /// unavailable chunks needed for target quality into `transfer`.
     ///
-    /// Viewpoints should be positioned with regard to the sphere's origin, and scaled such that
-    /// viewpoints on the surface are 1.0 units from the sphere's origin.
-    ///
-    /// Writes unavailable chunks needed for target quality to `transfer`.
-    pub fn update(&mut self, viewpoints: &[na::Point3<f64>], transfer: &mut Vec<Chunk>) {
+    /// Call [`Update::view`] for each active view. When the returned [`Update`] handle is dropped
+    /// (or [`Update::finish`] is called), unused slots are evicted and `transfer` is sorted by
+    /// depth and truncated to available cache capacity.
+    pub fn update<'a>(&'a mut self, transfer: &'a mut Vec<Chunk>) -> Update<'a> {
         transfer.clear();
-        self.render.clear();
-        self.walk(viewpoints, transfer);
-
-        // Make room for transfers by discarding chunks that we don't currently need.
-        let mut available = self.chunks.capacity() - self.chunks.len();
-        for idx in 0..self.chunks.capacity() {
-            if available >= transfer.len() {
-                break;
-            }
-            if !self.chunks.contains(idx)
-                || !self.chunks[idx].ready
-                || self.chunks[idx].in_frame == self.frame
-            {
-                continue;
-            }
-            let old = self.chunks.remove(idx);
-            self.index.remove(&old.chunk);
-            available += 1;
+        self.requested.clear();
+        Update {
+            manager: self,
+            transfer,
+            view_count: 0,
         }
-
-        // Prioritize transfers by chunk size to minimize uneven LoD and outright missing chunks.
-        transfer.sort_unstable_by_key(|t| t.depth);
-
-        transfer.truncate(available);
-        self.frame += 1;
-    }
-
-    /// Chunks that can be rendered immediately, with their LoD neighborhood and slot index
-    #[inline]
-    pub fn renderable(&self) -> &[(Chunk, Neighborhood, u32)] {
-        &self.render
     }
 
     /// Allocate a slot for writing
@@ -131,8 +198,8 @@ impl Manager {
             chunk,
             bounds: SubdivisionBounds::new(&chunk),
             ready: false,
-            renderable: false,
             in_frame: 0,
+            rendered_in_walk: 0,
         }) as u32;
         let old = self.index.insert(chunk, slot);
         debug_assert!(
@@ -155,24 +222,128 @@ impl Manager {
         self.index.get(chunk).cloned()
     }
 
-    fn walk(&mut self, viewpoints: &[na::Point3<f64>], transfers: &mut Vec<Chunk>) {
-        // Gather the set of chunks we can should render and want to transfer
-        for chunk in Face::iter().map(Chunk::root) {
-            let slot = self.get(&chunk);
-            // Kick off the loop for each face's quadtree
-            self.walk_inner(
-                viewpoints,
-                transfers,
-                ChunkState {
-                    chunk,
-                    slot,
-                    renderable: slot.is_some_and(|idx| self.chunks[idx as usize].ready),
-                },
-            );
+    fn next_walk_id(&mut self) -> u32 {
+        if let Some(next) = self.walk.checked_add(2) {
+            let id = self.walk;
+            self.walk = next;
+            id
+        } else {
+            for (_, slot) in self.chunks.iter_mut() {
+                slot.rendered_in_walk = 0;
+            }
+            self.walk = 4;
+            2
+        }
+    }
+
+    fn advance_frame(&mut self) {
+        match self.frame.checked_add(1) {
+            Some(next) => self.frame = next,
+            None => {
+                for (_, slot) in self.chunks.iter_mut() {
+                    slot.in_frame = 0;
+                }
+                self.frame = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn record_miss(&mut self, chunk: Chunk, dedup: bool, transfers: &mut Vec<Chunk>) {
+        if !dedup || self.requested.insert(chunk) {
+            transfers.push(chunk);
+        }
+    }
+
+    fn walk(
+        &mut self,
+        view: &mut View,
+        kind: ViewKind,
+        max_depth: u8,
+        dedup: bool,
+        transfers: &mut Vec<Chunk>,
+    ) {
+        view.render.clear();
+        // Even IDs mark rendered leaf chunks; `walk_id + 1` marks subdivided internal nodes so
+        // the neighborhood pass can stop immediately upon hitting a subdivided neighbor/ancestor.
+        let walk_id = self.next_walk_id();
+
+        let needs_neighborhood = match kind {
+            ViewKind::Perspective { origin } => {
+                let ctx = PerspectiveWalk {
+                    origin,
+                    max_depth,
+                    walk_id,
+                    dedup,
+                };
+                for chunk in Face::iter().map(Chunk::root) {
+                    let slot = self.get(&chunk);
+                    self.walk_perspective(
+                        &ctx,
+                        view,
+                        transfers,
+                        ChunkState {
+                            chunk,
+                            slot,
+                            renderable: slot.is_some_and(|idx| self.chunks[idx as usize].ready),
+                        },
+                    );
+                }
+                true
+            }
+            ViewKind::SphericalCap {
+                direction,
+                half_angle,
+            } => {
+                if half_angle < 0.0 || half_angle.is_nan() {
+                    return;
+                }
+                let mut cos_thresholds = [-2.0; 32];
+                for (d, threshold) in cos_thresholds
+                    .iter_mut()
+                    .enumerate()
+                    .take(usize::from(max_depth).min(31) + 1)
+                {
+                    let angle = half_angle + max_chunk_radius(d as u8);
+                    if angle < std::f64::consts::PI {
+                        *threshold = angle.cos();
+                    }
+                }
+                let mut ctx = CapWalk {
+                    direction: direction.into_inner(),
+                    half_angle,
+                    cos_thresholds,
+                    max_depth,
+                    walk_id,
+                    dedup,
+                    needs_neighborhood: false,
+                };
+                for chunk in Face::iter().map(Chunk::root) {
+                    let slot = self.get(&chunk);
+                    if !self.intersects_cap(&chunk, slot, &ctx.direction, ctx.cos_thresholds[0]) {
+                        continue;
+                    }
+                    self.walk_cap(
+                        &mut ctx,
+                        view,
+                        transfers,
+                        ChunkState {
+                            chunk,
+                            slot,
+                            renderable: slot.is_some_and(|idx| self.chunks[idx as usize].ready),
+                        },
+                    );
+                }
+                ctx.needs_neighborhood
+            }
+        };
+
+        if !needs_neighborhood {
+            return;
         }
 
-        // Compute the neighborhood of each rendered chunk.
-        for &mut (chunk, ref mut neighborhood, _) in &mut self.render {
+        // Compute the neighborhood of each rendered chunk in this view.
+        for &mut (chunk, ref mut neighborhood, _) in &mut view.render {
             for (edge, neighbor) in Edge::iter().zip(chunk.neighbors().iter()) {
                 for x in neighbor.path() {
                     let slot = match self.index.get(&x) {
@@ -180,9 +351,11 @@ impl Manager {
                         Some(&x) => x,
                     };
                     let state = &self.chunks[slot as usize];
-                    if state.in_frame == self.frame && state.renderable {
+                    if state.rendered_in_walk == walk_id {
                         neighborhood[edge] =
                             (chunk.depth - x.depth).min(self.config.max_neighbor_delta);
+                        break;
+                    } else if state.rendered_in_walk == walk_id + 1 {
                         break;
                     }
                 }
@@ -190,10 +363,30 @@ impl Manager {
         }
     }
 
-    /// Walk the quadtree below `chunk`, recording chunks to render and transfer.
-    fn walk_inner(
+    #[inline]
+    fn intersects_cap(
+        &self,
+        chunk: &Chunk,
+        slot: Option<u32>,
+        direction: &na::Vector3<f64>,
+        cos_threshold: f64,
+    ) -> bool {
+        if cos_threshold < -1.0 {
+            return true;
+        }
+        let center = match slot {
+            Some(idx) => self.chunks[idx as usize].bounds.center,
+            None => chunk.origin::<f64>().into_inner(),
+        };
+        center.dot(direction) >= cos_threshold
+    }
+
+    /// Walk the quadtree below `chunk` for a perspective view, recording chunks to render and
+    /// transfer.
+    fn walk_perspective(
         &mut self,
-        viewpoints: &[na::Point3<f64>],
+        ctx: &PerspectiveWalk,
+        view: &mut View,
         transfers: &mut Vec<Chunk>,
         chunk: ChunkState,
     ) {
@@ -202,21 +395,22 @@ impl Manager {
         let bounds = if let Some(idx) = chunk.slot {
             let slot = &mut self.chunks[idx as usize];
             slot.in_frame = self.frame;
-            slot.renderable = chunk.renderable;
             Some(slot.bounds)
         } else {
-            transfers.push(chunk.chunk);
+            self.record_miss(chunk.chunk, ctx.dedup, transfers);
             None
         };
 
-        let subdivide = chunk.chunk.depth < self.config.max_depth && {
+        let subdivide = chunk.chunk.depth < ctx.max_depth && {
             let bounds = bounds.unwrap_or_else(|| SubdivisionBounds::new(&chunk.chunk));
-            viewpoints.iter().any(|v| bounds.contains(v))
+            bounds.contains(&ctx.origin)
         };
         if !subdivide {
             if chunk.renderable {
-                self.render
-                    .push((chunk.chunk, Neighborhood::default(), chunk.slot.unwrap()));
+                let slot_idx = chunk.slot.unwrap();
+                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
+                view.render
+                    .push((chunk.chunk, Neighborhood::default(), slot_idx));
             }
             return;
         }
@@ -230,18 +424,25 @@ impl Manager {
         ];
         // The children of this chunk might be rendered if:
         let children_renderable = chunk.renderable // this subtree should be rendered at all, and
-            && child_slots                         // every child is already resident in the cache
-            .iter()
-            .all(|slot| slot.is_some_and(|x| self.chunks[x as usize].ready));
+            && child_slots // every child is already resident in the cache
+                .iter()
+                .all(|slot| slot.is_some_and(|x| self.chunks[x as usize].ready));
         // If this subtree should be rendered and the children can't be rendered, this chunk must be rendered.
-        if chunk.renderable && !children_renderable {
-            self.render
-                .push((chunk.chunk, Neighborhood::default(), chunk.slot.unwrap()));
+        if chunk.renderable {
+            let slot_idx = chunk.slot.unwrap();
+            if !children_renderable {
+                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
+                view.render
+                    .push((chunk.chunk, Neighborhood::default(), slot_idx));
+            } else {
+                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id + 1;
+            }
         }
         // Recurse into the children
         for (&child, &slot) in children.iter().zip(child_slots.iter()) {
-            self.walk_inner(
-                viewpoints,
+            self.walk_perspective(
+                ctx,
+                view,
                 transfers,
                 ChunkState {
                     chunk: child,
@@ -250,6 +451,170 @@ impl Manager {
                 },
             );
         }
+    }
+
+    /// Walk the quadtree below `chunk` for a spherical-cap view, culling chunks outside the cap.
+    fn walk_cap(
+        &mut self,
+        ctx: &mut CapWalk,
+        view: &mut View,
+        transfers: &mut Vec<Chunk>,
+        chunk: ChunkState,
+    ) {
+        if let Some(idx) = chunk.slot {
+            self.chunks[idx as usize].in_frame = self.frame;
+        } else {
+            self.record_miss(chunk.chunk, ctx.dedup, transfers);
+        }
+
+        if chunk.chunk.depth >= ctx.max_depth {
+            if chunk.renderable {
+                let slot_idx = chunk.slot.unwrap();
+                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
+                view.render
+                    .push((chunk.chunk, Neighborhood::default(), slot_idx));
+            }
+            return;
+        }
+
+        let child_depth = chunk.chunk.depth + 1;
+        let cos_threshold = ctx
+            .cos_thresholds
+            .get(usize::from(child_depth))
+            .copied()
+            .unwrap_or_else(|| {
+                let angle = ctx.half_angle + max_chunk_radius(child_depth);
+                if angle >= std::f64::consts::PI {
+                    -2.0
+                } else {
+                    angle.cos()
+                }
+            });
+
+        let children = chunk.chunk.children();
+        let mut child_states = [None; 4];
+        let mut any_visible = false;
+        let mut all_visible_ready = chunk.renderable;
+
+        for (dst, &child) in child_states.iter_mut().zip(children.iter()) {
+            let slot = self.get(&child);
+            if !self.intersects_cap(&child, slot, &ctx.direction, cos_threshold) {
+                continue;
+            }
+            any_visible = true;
+            let ready = slot.is_some_and(|x| self.chunks[x as usize].ready);
+            all_visible_ready &= ready;
+            *dst = Some((child, slot));
+        }
+
+        if !any_visible {
+            return;
+        }
+
+        if chunk.renderable {
+            let slot_idx = chunk.slot.unwrap();
+            if !all_visible_ready {
+                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
+                view.render
+                    .push((chunk.chunk, Neighborhood::default(), slot_idx));
+                ctx.needs_neighborhood = true;
+            } else {
+                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id + 1;
+            }
+        }
+
+        for (child, slot) in child_states.into_iter().flatten() {
+            self.walk_cap(
+                ctx,
+                view,
+                transfers,
+                ChunkState {
+                    chunk: child,
+                    renderable: all_visible_ready,
+                    slot,
+                },
+            );
+        }
+    }
+}
+
+struct PerspectiveWalk {
+    origin: na::Point3<f64>,
+    max_depth: u8,
+    walk_id: u32,
+    dedup: bool,
+}
+
+struct CapWalk {
+    direction: na::Vector3<f64>,
+    half_angle: f64,
+    /// Per-depth lower bound `cos(half_angle + max_chunk_radius(d))` on `center.dot(direction)` for
+    /// a chunk at depth `d` to intersect the cap, or `-2.0` when the expanded angle is `>= PI` (no
+    /// culling).
+    cos_thresholds: [f64; 32],
+    max_depth: u8,
+    walk_id: u32,
+    dedup: bool,
+    /// Set if any coarser fallback chunk was rendered; when false, all rendered chunks are at
+    /// `max_depth` (so all neighbor deltas are 0) and the neighborhood pass can be skipped.
+    needs_neighborhood: bool,
+}
+
+/// RAII handle for a single cache update pass across one or more [`View`]s
+pub struct Update<'a> {
+    manager: &'a mut Manager,
+    transfer: &'a mut Vec<Chunk>,
+    view_count: usize,
+}
+
+impl Update<'_> {
+    /// Compute the renderable chunks for `view` according to `kind` up to `max_depth`, recording
+    /// any unavailable chunks needed for target quality.
+    pub fn view(&mut self, view: &mut View, kind: ViewKind, max_depth: u8) {
+        // A single quadtree walk visits each chunk at most once, so only pay for transfer
+        // deduplication once a second view is added to this update pass.
+        let dedup = match self.view_count {
+            0 => false,
+            1 => {
+                self.manager.requested.extend(self.transfer.iter().copied());
+                true
+            }
+            _ => true,
+        };
+        self.view_count += 1;
+        self.manager
+            .walk(view, kind, max_depth, dedup, self.transfer);
+    }
+
+    /// Finalize the update, evicting unused slots and finalizing the transfer list.
+    ///
+    /// Equivalent to dropping this handle.
+    pub fn finish(self) {}
+}
+
+impl Drop for Update<'_> {
+    fn drop(&mut self) {
+        // Make room for transfers by discarding chunks that we don't currently need.
+        let mut available = self.manager.chunks.capacity() - self.manager.chunks.len();
+        for idx in 0..self.manager.chunks.capacity() {
+            if available >= self.transfer.len() {
+                break;
+            }
+            if !self.manager.chunks.contains(idx)
+                || !self.manager.chunks[idx].ready
+                || self.manager.chunks[idx].in_frame == self.manager.frame
+            {
+                continue;
+            }
+            let old = self.manager.chunks.remove(idx);
+            self.manager.index.remove(&old.chunk);
+            available += 1;
+        }
+
+        // Prioritize transfers by chunk size to minimize uneven LoD and outright missing chunks.
+        self.transfer.sort_unstable_by_key(|t| t.depth);
+        self.transfer.truncate(available);
+        self.manager.advance_frame();
     }
 }
 
@@ -334,6 +699,7 @@ impl SubdivisionBounds {
         let center = chunk.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
         let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
         let threshold_sq = 2.5 * SCALE_SQ * edge_length * edge_length * jacobian;
+
         Self {
             center,
             threshold_sq,
@@ -356,19 +722,36 @@ fn needs_subdivision(chunk: &Chunk, viewpoint: &na::Point3<f64>) -> bool {
 mod test {
     use super::*;
 
+    fn perspective(origin: na::Point3<f64>) -> ViewKind {
+        ViewKind::Perspective { origin }
+    }
+
+    fn update_single(
+        mgr: &mut Manager,
+        view: &mut View,
+        kind: ViewKind,
+        max_depth: u8,
+        transfers: &mut Vec<Chunk>,
+    ) {
+        let mut update = mgr.update(transfers);
+        update.view(view, kind, max_depth);
+    }
+
     #[test]
     fn transfer_completeness() {
         let mut mgr = Manager::new(2048, Config::default());
+        let mut view = View::new();
         let mut transfers = Vec::new();
-        mgr.update(&[na::Point3::from(na::Vector3::z())], &mut transfers);
-        assert_eq!(mgr.renderable().len(), 0);
+        let kind = perspective(na::Point3::from(na::Vector3::z()));
+        update_single(&mut mgr, &mut view, kind, 12, &mut transfers);
+        assert_eq!(view.renderable().len(), 0);
         for &transfer in &transfers {
             let slot = mgr.allocate(transfer).unwrap();
             mgr.release(slot);
         }
-        mgr.update(&[na::Point3::from(na::Vector3::z())], &mut transfers);
+        update_single(&mut mgr, &mut view, kind, 12, &mut transfers);
         assert_eq!(transfers.len(), 0);
-        assert_ne!(mgr.renderable().len(), 0);
+        assert_ne!(view.renderable().len(), 0);
     }
 
     #[test]
@@ -383,16 +766,19 @@ mod test {
             na::Point3::from(na::Vector3::new(0.0, 0.99, 1.0).normalize()),
         ];
         for max_depth in 0..=12 {
-            let config = Config {
-                max_depth,
-                ..Config::default()
-            };
-            let needed = config.slots_needed();
+            let needed = perspective_slots_needed(max_depth);
             let mut max_transfers = 0;
             for &viewpoint in &viewpoints {
-                let mut mgr = Manager::new(2048, config.clone());
+                let mut mgr = Manager::new(2048, Config::default());
+                let mut view = View::new();
                 let mut transfers = Vec::new();
-                mgr.update(&[viewpoint], &mut transfers);
+                update_single(
+                    &mut mgr,
+                    &mut view,
+                    perspective(viewpoint),
+                    max_depth,
+                    &mut transfers,
+                );
                 assert!(
                     transfers.len() <= needed,
                     "max_depth={max_depth}, viewpoint={viewpoint:?}: needed {needed}, got {}",
@@ -412,10 +798,13 @@ mod test {
     fn neighborhood() {
         use crate::cubemap::Coords;
         let mut mgr = Manager::new(2048, Config::default());
-        let viewpoint = na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize());
+        let mut view = View::new();
+        let kind = perspective(na::Point3::from(
+            na::Vector3::new(1.0, 1.0, 1.0).normalize(),
+        ));
         let mut transfers = Vec::new();
-        mgr.update(&[viewpoint], &mut transfers);
-        assert_eq!(mgr.renderable().len(), 0);
+        update_single(&mut mgr, &mut view, kind, 12, &mut transfers);
+        assert_eq!(view.renderable().len(), 0);
         // Get +X to LoD 1, +Y to LoD 0
         for &chunk in &[
             Chunk {
@@ -474,10 +863,10 @@ mod test {
 
         // Validate output
         let mut transfers = Vec::new();
-        mgr.update(&[viewpoint], &mut transfers);
-        assert_eq!(mgr.renderable().len(), 5);
+        update_single(&mut mgr, &mut view, kind, 12, &mut transfers);
+        assert_eq!(view.renderable().len(), 5);
         use std::collections::HashMap;
-        let neighbors = mgr
+        let neighbors = view
             .renderable()
             .iter()
             .map(|&(chunk, neighbors, _slot)| (chunk, neighbors))
@@ -506,9 +895,10 @@ mod test {
     #[test]
     fn incremental_transfer() {
         let mut mgr = Manager::new(2048, Config::default());
-        let viewpoint = na::Point3::from(na::Vector3::new(0.0, 1.0, 0.0));
+        let mut view = View::new();
+        let kind = perspective(na::Point3::from(na::Vector3::new(0.0, 1.0, 0.0)));
         let mut transfers = Vec::new();
-        mgr.update(&[viewpoint], &mut transfers);
+        update_single(&mut mgr, &mut view, kind, 12, &mut transfers);
         let expected = transfers.len();
         const BATCH_SIZE: usize = 17;
         let mut actual = 0;
@@ -518,8 +908,7 @@ mod test {
                 let slot = mgr.allocate(chunk).unwrap();
                 mgr.release(slot);
             }
-            transfers.clear();
-            mgr.update(&[viewpoint], &mut transfers);
+            update_single(&mut mgr, &mut view, kind, 12, &mut transfers);
             assert_eq!(transfers.len(), expected - actual);
         }
     }
@@ -541,9 +930,9 @@ mod test {
         ));
     }
 
-    fn assert_neighborhood_invariant(mgr: &Manager, all_roots_loaded: bool) {
+    fn assert_neighborhood_invariant(mgr: &Manager, view: &View, all_roots_loaded: bool) {
         use std::collections::HashMap;
-        let rendered: HashMap<Chunk, Neighborhood> = mgr
+        let rendered: HashMap<Chunk, Neighborhood> = view
             .renderable()
             .iter()
             .map(|&(chunk, n, _)| (chunk, n))
@@ -579,19 +968,19 @@ mod test {
 
     #[test]
     fn neighborhood_invariant_north_pole() {
+        let max_depth = 12;
         let config = Config {
-            max_depth: 12,
             max_neighbor_delta: 4,
         };
-        let mut mgr = Manager::new(config.slots_needed(), config);
+        let mut mgr = Manager::new(perspective_slots_needed(max_depth), config);
+        let mut view = View::new();
         let dir = na::Vector3::new(1e-3f64, 1.0, 1e-3).normalize();
-        let viewpoint = na::Point3::from(dir * (1.0 + 3000.0 / 6_371_000.0));
+        let kind = perspective(na::Point3::from(dir * (1.0 + 3000.0 / 6_371_000.0)));
 
         let mut transfer = Vec::new();
         loop {
-            transfer.clear();
-            mgr.update(&[viewpoint], &mut transfer);
-            assert_neighborhood_invariant(&mgr, false);
+            update_single(&mut mgr, &mut view, kind, max_depth, &mut transfer);
+            assert_neighborhood_invariant(&mgr, &view, false);
             if transfer.is_empty() {
                 break;
             }
@@ -600,7 +989,7 @@ mod test {
                 mgr.release(slot);
             }
         }
-        assert_neighborhood_invariant(&mgr, true);
+        assert_neighborhood_invariant(&mgr, &view, true);
     }
 
     #[test]
@@ -625,12 +1014,10 @@ mod test {
         let altitudes = [1.0, 1.0 + 3000.0 / 6_371_000.0, 1.05];
 
         for &(max_depth, max_neighbor_delta, batch_size) in &[(6, 4, 7), (10, 2, usize::MAX)] {
-            let config = Config {
-                max_depth,
-                max_neighbor_delta,
-            };
-            let slots = config.slots_needed();
+            let config = Config { max_neighbor_delta };
+            let slots = perspective_slots_needed(max_depth);
             let mut mgr = Manager::new(slots, config);
+            let mut view = View::new();
             let mut transfer = Vec::new();
 
             // Sweep viewpoints on the same manager to also exercise eviction and re-streaming
@@ -638,10 +1025,10 @@ mod test {
                 let unit = dir.normalize();
                 for &alt in &altitudes {
                     let viewpoint = na::Point3::from(unit * alt);
+                    let kind = perspective(viewpoint);
                     loop {
-                        transfer.clear();
-                        mgr.update(&[viewpoint], &mut transfer);
-                        assert_neighborhood_invariant(&mgr, false);
+                        update_single(&mut mgr, &mut view, kind, max_depth, &mut transfer);
+                        assert_neighborhood_invariant(&mgr, &view, false);
                         if transfer.is_empty() {
                             break;
                         }
@@ -650,8 +1037,8 @@ mod test {
                             mgr.release(slot);
                         }
                     }
-                    assert_neighborhood_invariant(&mgr, true);
-                    for &(chunk, n, _) in mgr.renderable() {
+                    assert_neighborhood_invariant(&mgr, &view, true);
+                    for &(chunk, n, _) in view.renderable() {
                         assert!(
                             chunk.depth == max_depth || !needs_subdivision(&chunk, &viewpoint),
                             "cache ran out of slots before reaching target LoD for {viewpoint:?} at max_depth={max_depth}"
@@ -662,7 +1049,7 @@ mod test {
                             if n[edge] > 1 {
                                 let anc = neighbor
                                     .path()
-                                    .find(|x| mgr.renderable().iter().any(|&(r, _, _)| r == *x))
+                                    .find(|x| view.renderable().iter().any(|&(r, _, _)| r == *x))
                                     .unwrap();
                                 assert!(
                                     anc.origin::<f64>().dot(&viewpoint.coords) < 0.0,
@@ -672,6 +1059,309 @@ mod test {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spherical_cap_culling_and_coverage() {
+        let mut mgr = Manager::new(4096, Config::default());
+        let mut view = View::new();
+        let mut transfers = Vec::new();
+
+        let direction = na::Unit::new_normalize(na::Vector3::new(0.0, 0.0, 1.0));
+        let half_angle = 0.15; // ~8.6 degrees, well inside +Z face
+        let depth = 5;
+        let kind = ViewKind::SphericalCap {
+            direction,
+            half_angle,
+        };
+
+        // Stream incrementally to verify fallback rendering & neighborhoods at every step
+        loop {
+            update_single(&mut mgr, &mut view, kind, depth, &mut transfers);
+            assert_neighborhood_invariant(&mgr, &view, false);
+            // Far faces must never be requested or rendered
+            assert!(
+                transfers.iter().all(|c| c.coords.face == Face::Pz),
+                "unexpected non-+Z chunks requested for small +Z cap: {transfers:?}"
+            );
+            assert!(
+                view.renderable()
+                    .iter()
+                    .all(|(c, _, _)| c.coords.face == Face::Pz),
+                "unexpected non-+Z chunks rendered for small +Z cap"
+            );
+            if transfers.is_empty() {
+                break;
+            }
+            for &chunk in transfers.iter().take(7) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+
+        // Once converged, every rendered chunk is at `depth` with zero neighbor deltas
+        assert!(!view.renderable().is_empty());
+        let rendered_set: HashSet<Chunk> = view.renderable().iter().map(|&(c, _, _)| c).collect();
+        for &(chunk, n, _) in view.renderable() {
+            assert_eq!(chunk.depth, depth);
+            assert_eq!(n, Neighborhood::default());
+        }
+
+        // Every chunk at `depth` whose center lies inside the cap must be rendered
+        let res = 1u32 << depth;
+        let cos_h = half_angle.cos();
+        for face in Face::iter() {
+            for y in 0..res {
+                for x in 0..res {
+                    let chunk = Chunk {
+                        coords: crate::cubemap::Coords { x, y, face },
+                        depth,
+                    };
+                    if chunk.origin::<f64>().dot(&direction) >= cos_h {
+                        assert!(
+                            rendered_set.contains(&chunk),
+                            "chunk {chunk:?} inside spherical cap was missed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spherical_cap_edge_cases() {
+        let mut mgr = Manager::new(4096, Config::default());
+        let mut view = View::new();
+        let mut transfers = Vec::new();
+
+        // Negative half_angle -> empty
+        let kind = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0)),
+            half_angle: -0.1,
+        };
+        update_single(&mut mgr, &mut view, kind, 3, &mut transfers);
+        assert!(transfers.is_empty());
+        assert!(view.renderable().is_empty());
+
+        // Zero half_angle -> includes the chunk containing the direction
+        let dir = na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0));
+        let kind = ViewKind::SphericalCap {
+            direction: dir,
+            half_angle: 0.0,
+        };
+        loop {
+            update_single(&mut mgr, &mut view, kind, 3, &mut transfers);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        let target = Chunk::from_vector(3, &dir.cast::<f32>());
+        assert!(view.renderable().iter().any(|&(c, _, _)| c == target));
+        assert!(view.renderable().iter().all(|&(c, _, _)| c.depth == 3));
+
+        // half_angle >= PI -> covers the entire sphere (6 * 4^2 = 96 chunks at depth 2)
+        let kind = ViewKind::SphericalCap {
+            direction: dir,
+            half_angle: std::f64::consts::PI,
+        };
+        loop {
+            update_single(&mut mgr, &mut view, kind, 2, &mut transfers);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert_eq!(view.renderable().len(), 6 * 4 * 4);
+        assert!(view.renderable().iter().all(|&(c, _, _)| c.depth == 2));
+    }
+
+    #[test]
+    fn multi_view_isolation_and_deduplication() {
+        let mut mgr = Manager::new(
+            4096,
+            Config {
+                max_neighbor_delta: 4,
+            },
+        );
+        let mut main_view = View::new();
+        let mut minimap_view = View::new();
+        let mut transfers = Vec::new();
+
+        let dir = na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0));
+        let main_kind = ViewKind::Perspective {
+            origin: na::Point3::from(dir.into_inner()),
+        };
+        let minimap_kind = ViewKind::SphericalCap {
+            direction: dir,
+            half_angle: 0.25,
+        };
+
+        loop {
+            {
+                let mut update = mgr.update(&mut transfers);
+                update.view(&mut main_view, main_kind, 8);
+                update.view(&mut minimap_view, minimap_kind, 3);
+            }
+
+            // Transfers must not contain duplicates even though both views overlap heavily
+            let unique: HashSet<Chunk> = transfers.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                transfers.len(),
+                "duplicate chunks in transfers"
+            );
+
+            assert_neighborhood_invariant(&mgr, &main_view, false);
+            assert_neighborhood_invariant(&mgr, &minimap_view, false);
+
+            if transfers.is_empty() {
+                break;
+            }
+            for &chunk in transfers.iter().take(13) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+
+        assert_neighborhood_invariant(&mgr, &main_view, true);
+        assert_neighborhood_invariant(&mgr, &minimap_view, false);
+
+        // Main view reaches depth 8 near the viewpoint
+        assert!(main_view.renderable().iter().any(|&(c, _, _)| c.depth == 8));
+        // Minimap renders strictly at depth 3 with 0 neighbor deltas, unaffected by main_view's
+        // deeper subdivisions of the same region
+        assert!(!minimap_view.renderable().is_empty());
+        for &(chunk, n, _) in minimap_view.renderable() {
+            assert_eq!(chunk.depth, 3);
+            assert_eq!(n, Neighborhood::default());
+        }
+        // Minimap should only touch the 3 faces meeting at (1, 1, 1)
+        for &(chunk, _, _) in minimap_view.renderable() {
+            assert!(matches!(chunk.coords.face, Face::Px | Face::Py | Face::Pz));
+        }
+    }
+
+    #[test]
+    fn eviction_after_dropping_view() {
+        // Tight cache that can hold one perspective view at depth 4, or one cap, but not two
+        // antipodal views simultaneously without evicting an inactive one.
+        let depth = 4;
+        let slots = perspective_slots_needed(depth);
+        let mut mgr = Manager::new(slots, Config::default());
+        let mut view_a = View::new();
+        let mut view_b = View::new();
+        let mut transfers = Vec::new();
+
+        let kind_a = ViewKind::Perspective {
+            origin: na::Point3::from(na::Vector3::z()),
+        };
+        let kind_b = ViewKind::Perspective {
+            origin: na::Point3::from(-na::Vector3::z()),
+        };
+
+        // Fully populate view_a
+        loop {
+            update_single(&mut mgr, &mut view_a, kind_a, depth, &mut transfers);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert!(view_a
+            .renderable()
+            .iter()
+            .any(|&(c, _, _)| c.depth == depth));
+
+        // Stop updating view_a and switch to view_b; view_a's unused slots must be evicted to
+        // make room for view_b to fully converge.
+        loop {
+            update_single(&mut mgr, &mut view_b, kind_b, depth, &mut transfers);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert!(view_b
+            .renderable()
+            .iter()
+            .any(|&(c, _, _)| c.depth == depth));
+    }
+
+    #[test]
+    fn spherical_cap_slots_needed_bound() {
+        assert_eq!(spherical_cap_slots_needed(-0.1, 6), 0);
+        assert_eq!(spherical_cap_slots_needed(f64::NAN, 6), 0);
+        // Full sphere at depth 2: 6 + 24 + 96 = 126
+        assert_eq!(spherical_cap_slots_needed(std::f64::consts::PI, 2), 126);
+
+        let directions = [
+            na::Unit::new_normalize(na::Vector3::new(0.0, 0.0, 1.0)),
+            na::Unit::new_normalize(na::Vector3::new(1.0, 0.0, 1.0)),
+            na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0)),
+            na::Unit::new_normalize(na::Vector3::new(0.2873, 1.0, 1.0)),
+            na::Unit::new_normalize(na::Vector3::new(0.66, 0.66, 1.0)),
+            na::Unit::new_normalize(na::Vector3::new(0.0, 0.99, 1.0)),
+        ];
+        let angles = [0.0, 0.01, 0.05, 0.15, 0.5, 1.2, std::f64::consts::PI];
+
+        for max_depth in 0..=6 {
+            for &half_angle in &angles {
+                let needed = spherical_cap_slots_needed(half_angle, max_depth);
+                let mut mgr = Manager::new(needed.max(1), Config::default());
+                let mut view = View::new();
+                let mut transfers = Vec::new();
+                for &direction in &directions {
+                    let kind = ViewKind::SphericalCap {
+                        direction,
+                        half_angle,
+                    };
+                    // Stream to convergence in a fresh manager sized exactly to `needed`
+                    let mut fresh = Manager::new(needed.max(1), Config::default());
+                    update_single(&mut fresh, &mut view, kind, max_depth, &mut transfers);
+                    assert!(
+                        transfers.len() <= needed,
+                        "max_depth={max_depth}, half_angle={half_angle}, dir={direction:?}: needed {needed}, got {}",
+                        transfers.len()
+                    );
+                    for chunk in transfers.drain(..) {
+                        let slot = fresh.allocate(chunk).unwrap();
+                        fresh.release(slot);
+                    }
+                    update_single(&mut fresh, &mut view, kind, max_depth, &mut transfers);
+                    assert!(
+                        transfers.is_empty(),
+                        "max_depth={max_depth}, half_angle={half_angle}: did not converge in {needed} slots"
+                    );
+                }
+                // Also verify eviction/reuse on a single manager sized to `needed`
+                for &direction in &directions {
+                    let kind = ViewKind::SphericalCap {
+                        direction,
+                        half_angle,
+                    };
+                    update_single(&mut mgr, &mut view, kind, max_depth, &mut transfers);
+                    for chunk in transfers.drain(..) {
+                        let slot = mgr.allocate(chunk).unwrap();
+                        mgr.release(slot);
+                    }
+                    update_single(&mut mgr, &mut view, kind, max_depth, &mut transfers);
+                    assert!(transfers.is_empty());
                 }
             }
         }

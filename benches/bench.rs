@@ -29,28 +29,79 @@ fn face_coords(c: &mut Criterion) {
 }
 
 fn cache(c: &mut Criterion) {
+    use planetmap::cache::{View, ViewKind};
+
+    let z_view = ViewKind::Perspective {
+        origin: na::Point3::from(na::Vector3::z()),
+    };
     let mut mgr = CacheManager::new(2048, Default::default());
+    let mut view = View::with_capacity(2048);
     let mut transfers = Vec::with_capacity(2048);
-    mgr.update(&[na::Point3::from(na::Vector3::z())], &mut transfers);
+    mgr.update(&mut transfers).view(&mut view, z_view, 12);
     resolve_transfers(&mut mgr, &mut transfers);
     c.bench_function("best-case update", move |b| {
         let mut transfers = Vec::with_capacity(2048);
-        b.iter(|| mgr.update(&[na::Point3::from(na::Vector3::z())], &mut transfers));
+        b.iter(|| mgr.update(&mut transfers).view(&mut view, z_view, 12));
         transfers.clear();
     });
 
     let mut mgr = CacheManager::new(2048, Default::default());
-    mgr.update(&[na::Point3::from(na::Vector3::z())], &mut transfers);
+    let mut view = View::with_capacity(2048);
+    mgr.update(&mut transfers).view(&mut view, z_view, 12);
     resolve_transfers(&mut mgr, &mut transfers);
-    let diagonal1 = na::Point3::from(-na::Vector3::new(1.0, 1.0, 1.0).normalize());
-    let diagonal2 = na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize());
+    let diagonal1 = ViewKind::Perspective {
+        origin: na::Point3::from(-na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+    };
+    let diagonal2 = ViewKind::Perspective {
+        origin: na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+    };
     c.bench_function("worst-case update", move |b| {
         let mut which = true;
         b.iter(|| {
             if which {
-                mgr.update(&[diagonal1], &mut transfers);
+                mgr.update(&mut transfers).view(&mut view, diagonal1, 12);
             } else {
-                mgr.update(&[diagonal2], &mut transfers);
+                mgr.update(&mut transfers).view(&mut view, diagonal2, 12);
+            }
+            resolve_transfers(&mut mgr, &mut transfers);
+            which = !which;
+        });
+        transfers.clear();
+    });
+
+    let cap1 = ViewKind::SphericalCap {
+        direction: na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0)),
+        half_angle: 0.25,
+    };
+    let cap2 = ViewKind::SphericalCap {
+        direction: na::Unit::new_normalize(-na::Vector3::new(1.0, 1.0, 1.0)),
+        half_angle: 0.25,
+    };
+    let cap_depth = 6;
+    let cap_slots = planetmap::cache::spherical_cap_slots_needed(0.25, cap_depth);
+    let mut mgr = CacheManager::new(cap_slots, Default::default());
+    let mut view = View::with_capacity(cap_slots);
+    let mut transfers = Vec::with_capacity(cap_slots);
+    mgr.update(&mut transfers).view(&mut view, cap1, cap_depth);
+    resolve_transfers(&mut mgr, &mut transfers);
+    c.bench_function("spherical cap best-case update", move |b| {
+        let mut transfers = Vec::with_capacity(cap_slots);
+        b.iter(|| mgr.update(&mut transfers).view(&mut view, cap1, cap_depth));
+        transfers.clear();
+    });
+
+    let mut mgr = CacheManager::new(cap_slots, Default::default());
+    let mut view = View::with_capacity(cap_slots);
+    let mut transfers = Vec::with_capacity(cap_slots);
+    mgr.update(&mut transfers).view(&mut view, cap1, cap_depth);
+    resolve_transfers(&mut mgr, &mut transfers);
+    c.bench_function("spherical cap worst-case update", move |b| {
+        let mut which = true;
+        b.iter(|| {
+            if which {
+                mgr.update(&mut transfers).view(&mut view, cap1, cap_depth);
+            } else {
+                mgr.update(&mut transfers).view(&mut view, cap2, cap_depth);
             }
             resolve_transfers(&mut mgr, &mut transfers);
             which = !which;
