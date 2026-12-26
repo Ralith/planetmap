@@ -142,6 +142,42 @@ fn cache(c: &mut Criterion) {
         });
         transfers.clear();
     });
+
+    // Cycle across 4 orthogonal viewpoints in a 1.5x-sized cache so every update triggers partial
+    // LRU eviction and reallocation.
+    let evict_depth = 12;
+    let evict_slots = planetmap::cache::perspective_slots_needed(evict_depth) * 3 / 2;
+    let mut mgr = CacheManager::new(evict_slots, Default::default());
+    let mut view = View::with_capacity(evict_slots);
+    let mut transfers = Vec::with_capacity(evict_slots);
+    let views = [
+        ViewKind::Perspective {
+            origin: na::Point3::from(na::Vector3::x()),
+        },
+        ViewKind::Perspective {
+            origin: na::Point3::from(na::Vector3::y()),
+        },
+        ViewKind::Perspective {
+            origin: na::Point3::from(-na::Vector3::x()),
+        },
+        ViewKind::Perspective {
+            origin: na::Point3::from(-na::Vector3::y()),
+        },
+    ];
+    for &v in &views[..2] {
+        mgr.update(&mut transfers).view(&mut view, v, evict_depth);
+        resolve_transfers(&mut mgr, &mut transfers);
+    }
+    c.bench_function("evicting update", move |b| {
+        let mut i = 0usize;
+        b.iter(|| {
+            mgr.update(&mut transfers)
+                .view(&mut view, views[i & 3], evict_depth);
+            resolve_transfers(&mut mgr, &mut transfers);
+            i += 1;
+        });
+        transfers.clear();
+    });
 }
 
 fn resolve_transfers(mgr: &mut CacheManager, transfers: &mut Vec<Chunk>) {

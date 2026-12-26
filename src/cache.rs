@@ -150,6 +150,9 @@ pub struct Manager {
     index: HashMap<Chunk, u32>,
     /// Deduplication set for transfer requests when multiple views are updated in a single pass
     requested: HashSet<Chunk>,
+    /// Scratch buffer of eviction candidates `(in_frame, Reverse(depth), slot_idx)` reused across
+    /// updates to select the oldest (and deepest, on ties) unused slots without per-frame allocation
+    evict: Vec<(u32, std::cmp::Reverse<u8>, u32)>,
     config: Config,
     /// Frame counter used to update `Slot.in_frame` (1-indexed so 0 represents "never visited")
     frame: u32,
@@ -164,6 +167,7 @@ impl Manager {
             chunks: Slab::with_capacity(slots),
             index: HashMap::with_capacity(slots),
             requested: HashSet::new(),
+            evict: Vec::new(),
             config,
             frame: 1,
             walk: 2,
@@ -594,21 +598,32 @@ impl Update<'_> {
 
 impl Drop for Update<'_> {
     fn drop(&mut self) {
-        // Make room for transfers by discarding chunks that we don't currently need.
+        // Make room for transfers by discarding the least-recently-used chunks that we don't
+        // currently need, breaking ties by evicting finer (deeper) chunks first.
         let mut available = self.manager.chunks.capacity() - self.manager.chunks.len();
-        for idx in 0..self.manager.chunks.capacity() {
-            if available >= self.transfer.len() {
-                break;
+        let need = self.transfer.len().saturating_sub(available);
+        if need > 0 {
+            self.manager.evict.clear();
+            for (idx, slot) in self.manager.chunks.iter() {
+                if slot.ready && slot.in_frame != self.manager.frame {
+                    self.manager.evict.push((
+                        slot.in_frame,
+                        std::cmp::Reverse(slot.chunk.depth),
+                        idx as u32,
+                    ));
+                }
             }
-            if !self.manager.chunks.contains(idx)
-                || !self.manager.chunks[idx].ready
-                || self.manager.chunks[idx].in_frame == self.manager.frame
-            {
-                continue;
+            let evict_count = need.min(self.manager.evict.len());
+            if evict_count > 0 {
+                if evict_count < self.manager.evict.len() {
+                    self.manager.evict.select_nth_unstable(evict_count - 1);
+                }
+                for &(_, _, idx) in &self.manager.evict[..evict_count] {
+                    let old = self.manager.chunks.remove(idx as usize);
+                    self.manager.index.remove(&old.chunk);
+                }
+                available += evict_count;
             }
-            let old = self.manager.chunks.remove(idx);
-            self.manager.index.remove(&old.chunk);
-            available += 1;
         }
 
         // Prioritize transfers by chunk size to minimize uneven LoD and outright missing chunks.
@@ -1365,5 +1380,99 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lru_eviction_order() {
+        // Three disjoint small caps on +X, +Y, +Z faces. Size the cache to hold exactly 2 caps,
+        // visit A then B (so A is older than B), then visit C: A must be evicted while B stays
+        // resident (0 transfers upon returning to B).
+        let depth = 3;
+        let half_angle = 0.05;
+        let cap_a = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(na::Vector3::x()),
+            half_angle,
+        };
+        let cap_b = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(na::Vector3::y()),
+            half_angle,
+        };
+        let cap_c = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(na::Vector3::z()),
+            half_angle,
+        };
+
+        // Measure exact slot count for one cap
+        let mut probe = Manager::new(1024, Config::default());
+        let mut view = View::new();
+        let mut transfers = Vec::new();
+        update_single(&mut probe, &mut view, cap_a, depth, &mut transfers);
+        let cap_slots = transfers.len();
+        assert!(cap_slots > 0);
+
+        let mut mgr = Manager::new(cap_slots * 2, Config::default());
+        let stream_all = |mgr: &mut Manager, view: &mut View, kind: ViewKind| {
+            let mut t = Vec::new();
+            loop {
+                update_single(mgr, view, kind, depth, &mut t);
+                if t.is_empty() {
+                    break;
+                }
+                for chunk in t.drain(..) {
+                    let slot = mgr.allocate(chunk).unwrap();
+                    mgr.release(slot);
+                }
+            }
+        };
+
+        // Populate A (older), then B (more recent), then C (forces eviction of 1 cap's worth)
+        stream_all(&mut mgr, &mut view, cap_a);
+        stream_all(&mut mgr, &mut view, cap_b);
+        stream_all(&mut mgr, &mut view, cap_c);
+
+        // B was more recently used than A, so B must still be completely resident
+        update_single(&mut mgr, &mut view, cap_b, depth, &mut transfers);
+        assert!(
+            transfers.is_empty(),
+            "more recently used cap B should not have been evicted; missing {transfers:?}"
+        );
+    }
+
+    #[test]
+    fn lru_eviction_prefers_deeper_on_tie() {
+        // Two chunks (depth 0 and depth 1) last used in the same frame; when 1 slot must be
+        // evicted, the depth-1 chunk should be evicted before the depth-0 chunk.
+        let mut mgr = Manager::new(2, Config::default());
+        let mut view = View::new();
+        let mut transfers = Vec::new();
+
+        let root_pz = Chunk::root(Face::Pz);
+        let child_pz = root_pz.children()[0];
+        let s0 = mgr.allocate(root_pz).unwrap();
+        mgr.release(s0);
+        let s1 = mgr.allocate(child_pz).unwrap();
+        mgr.release(s1);
+
+        // Touch both in the same frame via a zero-radius cap centered on `child_pz`.
+        let cap_child = ViewKind::SphericalCap {
+            direction: child_pz.origin::<f64>(),
+            half_angle: 0.0,
+        };
+        update_single(&mut mgr, &mut view, cap_child, 1, &mut transfers);
+        assert_eq!(
+            mgr.chunks[s0 as usize].in_frame,
+            mgr.chunks[s1 as usize].in_frame
+        );
+
+        // Now request 1 chunk on the opposite face (-Z at depth 0), forcing 1 eviction.
+        let cap_nz = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(-na::Vector3::z()),
+            half_angle: 0.0,
+        };
+        update_single(&mut mgr, &mut view, cap_nz, 0, &mut transfers);
+        assert_eq!(transfers, [Chunk::root(Face::Nz)]);
+        // Depth-0 root_pz must survive; depth-1 child_pz must have been evicted.
+        assert!(mgr.get(&root_pz).is_some());
+        assert!(mgr.get(&child_pz).is_none());
     }
 }
