@@ -108,6 +108,40 @@ fn cache(c: &mut Criterion) {
         });
         transfers.clear();
     });
+
+    const EARTH_RADIUS: f64 = 6_371e3;
+    let half_angle = 50e3 / EARTH_RADIUS;
+    let dir = na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0));
+    let perspective = ViewKind::Perspective {
+        origin: na::Point3::from(dir.into_inner()),
+    };
+    let cap = ViewKind::SphericalCap {
+        direction: dir,
+        half_angle,
+    };
+    let perspective_depth = 12;
+    let cap_depth = 10;
+    let slots = planetmap::cache::perspective_slots_needed(perspective_depth)
+        + planetmap::cache::spherical_cap_slots_needed(half_angle, cap_depth);
+    let mut mgr = CacheManager::new(slots, Default::default());
+    let mut main_view = View::with_capacity(slots);
+    let mut cap_view = View::with_capacity(slots);
+    let mut transfers = Vec::with_capacity(slots);
+    {
+        let mut update = mgr.update(&mut transfers);
+        update.view(&mut main_view, perspective, perspective_depth);
+        update.view(&mut cap_view, cap, cap_depth);
+    }
+    resolve_transfers(&mut mgr, &mut transfers);
+    c.bench_function("perspective + 50km cap update", move |b| {
+        let mut transfers = Vec::with_capacity(slots);
+        b.iter(|| {
+            let mut update = mgr.update(&mut transfers);
+            update.view(&mut main_view, perspective, perspective_depth);
+            update.view(&mut cap_view, cap, cap_depth);
+        });
+        transfers.clear();
+    });
 }
 
 fn resolve_transfers(mgr: &mut CacheManager, transfers: &mut Vec<Chunk>) {
