@@ -222,8 +222,16 @@ impl Manager {
         self.chunks[slot as usize].ready = true;
     }
 
-    fn get(&self, chunk: &Chunk) -> Option<u32> {
-        self.index.get(chunk).cloned()
+    /// Look up the readable slot associated with `chunk`, if any
+    ///
+    /// Guaranteed to return `Some` for any chunk returned from [`View::renderable`] and its
+    /// ancestors from the most recent [`Manager::update`]. Returned slots remain valid to read
+    /// until the next [`Manager::update`].
+    pub fn get(&self, chunk: &Chunk) -> Option<u32> {
+        self.index
+            .get(chunk)
+            .copied()
+            .filter(|&slot| self.chunks[slot as usize].ready)
     }
 
     fn next_walk_id(&mut self) -> u32 {
@@ -281,7 +289,7 @@ impl Manager {
                     dedup,
                 };
                 for chunk in Face::iter().map(Chunk::root) {
-                    let slot = self.get(&chunk);
+                    let slot = self.index.get(&chunk).copied();
                     self.walk_perspective(
                         &ctx,
                         view,
@@ -323,7 +331,7 @@ impl Manager {
                     needs_neighborhood: false,
                 };
                 for chunk in Face::iter().map(Chunk::root) {
-                    let slot = self.get(&chunk);
+                    let slot = self.index.get(&chunk).copied();
                     if !self.intersects_cap(&chunk, slot, &ctx.direction, ctx.cos_thresholds[0]) {
                         continue;
                     }
@@ -421,10 +429,10 @@ impl Manager {
 
         let children = chunk.chunk.children();
         let child_slots = [
-            self.get(&children[Edge::Nx]),
-            self.get(&children[Edge::Ny]),
-            self.get(&children[Edge::Px]),
-            self.get(&children[Edge::Py]),
+            self.index.get(&children[Edge::Nx]).copied(),
+            self.index.get(&children[Edge::Ny]).copied(),
+            self.index.get(&children[Edge::Px]).copied(),
+            self.index.get(&children[Edge::Py]).copied(),
         ];
         // The children of this chunk might be rendered if:
         let children_renderable = chunk.renderable // this subtree should be rendered at all, and
@@ -501,7 +509,7 @@ impl Manager {
         let mut all_visible_ready = chunk.renderable;
 
         for (dst, &child) in child_states.iter_mut().zip(children.iter()) {
-            let slot = self.get(&child);
+            let slot = self.index.get(&child).copied();
             if !self.intersects_cap(&child, slot, &ctx.direction, cos_threshold) {
                 continue;
             }
@@ -1474,5 +1482,16 @@ mod test {
         // Depth-0 root_pz must survive; depth-1 child_pz must have been evicted.
         assert!(mgr.get(&root_pz).is_some());
         assert!(mgr.get(&child_pz).is_none());
+    }
+
+    #[test]
+    fn get_hides_unreleased_slots() {
+        let mut mgr = Manager::new(8, Config::default());
+        let root = Chunk::root(Face::Pz);
+        assert_eq!(mgr.get(&root), None);
+        let slot = mgr.allocate(root).unwrap();
+        assert_eq!(mgr.get(&root), None);
+        mgr.release(slot);
+        assert_eq!(mgr.get(&root), Some(slot));
     }
 }
