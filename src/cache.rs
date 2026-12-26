@@ -180,11 +180,11 @@ impl Manager {
     /// Call [`Update::view`] for each active view. When the returned [`Update`] handle is dropped
     /// (or [`Update::finish`] is called), unused slots are evicted and `transfer` is sorted by
     /// depth and truncated to available cache capacity.
-    pub fn update<'a>(&'a mut self, transfer: &'a mut Vec<Chunk>) -> Update<'a> {
+    pub fn update<'m, 't>(&'m mut self, transfer: &'t mut Vec<Chunk>) -> Update<'m, 't> {
         transfer.clear();
         self.requested.clear();
         Update {
-            manager: self,
+            manager: Some(self),
             transfer,
             view_count: 0,
         }
@@ -573,73 +573,124 @@ struct CapWalk {
 }
 
 /// RAII handle for a single cache update pass across one or more [`View`]s
-pub struct Update<'a> {
-    manager: &'a mut Manager,
-    transfer: &'a mut Vec<Chunk>,
+pub struct Update<'m, 't> {
+    manager: Option<&'m mut Manager>,
+    transfer: &'t mut Vec<Chunk>,
     view_count: usize,
 }
 
-impl Update<'_> {
+impl<'m, 't> Update<'m, 't> {
     /// Compute the renderable chunks for `view` according to `kind` up to `max_depth`, recording
     /// any unavailable chunks needed for target quality.
     pub fn view(&mut self, view: &mut View, kind: ViewKind, max_depth: u8) {
+        let manager = self.manager.as_deref_mut().unwrap();
         // A single quadtree walk visits each chunk at most once, so only pay for transfer
         // deduplication once a second view is added to this update pass.
         let dedup = match self.view_count {
             0 => false,
             1 => {
-                self.manager.requested.extend(self.transfer.iter().copied());
+                manager.requested.extend(self.transfer.iter().copied());
                 true
             }
             _ => true,
         };
         self.view_count += 1;
-        self.manager
-            .walk(view, kind, max_depth, dedup, self.transfer);
+        manager.walk(view, kind, max_depth, dedup, self.transfer);
     }
 
     /// Finalize the update, evicting unused slots and finalizing the transfer list.
     ///
-    /// Equivalent to dropping this handle.
-    pub fn finish(self) {}
-}
+    /// Returns an iterator over the slot indices evicted during this update. Dropping this handle
+    /// performs the same finalization without returning the evicted slots.
+    pub fn finish(mut self) -> Evicted<'m> {
+        let manager = self.manager.take().unwrap();
+        let evict_count = Self::finish_inner(manager, self.transfer);
+        Evicted {
+            inner: manager.evict[..evict_count].iter(),
+        }
+    }
 
-impl Drop for Update<'_> {
-    fn drop(&mut self) {
+    fn finish_inner(manager: &mut Manager, transfer: &mut Vec<Chunk>) -> usize {
         // Make room for transfers by discarding the least-recently-used chunks that we don't
         // currently need, breaking ties by evicting finer (deeper) chunks first.
-        let mut available = self.manager.chunks.capacity() - self.manager.chunks.len();
-        let need = self.transfer.len().saturating_sub(available);
+        let mut available = manager.chunks.capacity() - manager.chunks.len();
+        let need = transfer.len().saturating_sub(available);
+        let mut evict_count = 0;
         if need > 0 {
-            self.manager.evict.clear();
-            for (idx, slot) in self.manager.chunks.iter() {
-                if slot.ready && slot.in_frame != self.manager.frame {
-                    self.manager.evict.push((
+            manager.evict.clear();
+            for (idx, slot) in manager.chunks.iter() {
+                if slot.ready && slot.in_frame != manager.frame {
+                    manager.evict.push((
                         slot.in_frame,
                         std::cmp::Reverse(slot.chunk.depth),
                         idx as u32,
                     ));
                 }
             }
-            let evict_count = need.min(self.manager.evict.len());
+            evict_count = need.min(manager.evict.len());
             if evict_count > 0 {
-                if evict_count < self.manager.evict.len() {
-                    self.manager.evict.select_nth_unstable(evict_count - 1);
+                if evict_count < manager.evict.len() {
+                    manager.evict.select_nth_unstable(evict_count - 1);
                 }
-                for &(_, _, idx) in &self.manager.evict[..evict_count] {
-                    let old = self.manager.chunks.remove(idx as usize);
-                    self.manager.index.remove(&old.chunk);
+                for &(_, _, idx) in &manager.evict[..evict_count] {
+                    let old = manager.chunks.remove(idx as usize);
+                    manager.index.remove(&old.chunk);
                 }
                 available += evict_count;
             }
         }
 
         // Prioritize transfers by chunk size to minimize uneven LoD and outright missing chunks.
-        self.transfer.sort_unstable_by_key(|t| t.depth);
-        self.transfer.truncate(available);
-        self.manager.advance_frame();
+        transfer.sort_unstable_by_key(|t| t.depth);
+        transfer.truncate(available);
+        manager.advance_frame();
+        evict_count
     }
 }
+
+impl Drop for Update<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.take() {
+            Self::finish_inner(manager, self.transfer);
+        }
+    }
+}
+
+/// Iterator over slot indices evicted during a cache [`Update`]
+#[derive(Debug, Clone)]
+pub struct Evicted<'a> {
+    inner: std::slice::Iter<'a, (u32, std::cmp::Reverse<u8>, u32)>,
+}
+
+impl Iterator for Evicted<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        self.inner.next().map(|&(_, _, idx)| idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for Evicted<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<u32> {
+        self.inner.next_back().map(|&(_, _, idx)| idx)
+    }
+}
+
+impl ExactSizeIterator for Evicted<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl std::iter::FusedIterator for Evicted<'_> {}
 
 /// For each edge of a particular chunk, this represents the number of LoD levels higher that chunk
 /// is than its neighbor on that edge.
@@ -1493,5 +1544,48 @@ mod test {
         assert_eq!(mgr.get(&root), None);
         mgr.release(slot);
         assert_eq!(mgr.get(&root), Some(slot));
+    }
+
+    #[test]
+    fn finish_reports_evicted_slots() {
+        let mut mgr = Manager::new(2, Config::default());
+        let mut view = View::new();
+        let mut transfers = Vec::new();
+
+        let root_pz = Chunk::root(Face::Pz);
+        let root_px = Chunk::root(Face::Px);
+        let s_pz = mgr.allocate(root_pz).unwrap();
+        mgr.release(s_pz);
+        let s_px = mgr.allocate(root_px).unwrap();
+        mgr.release(s_px);
+
+        // Touch +Z only (no eviction needed)
+        let cap_pz = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(na::Vector3::z()),
+            half_angle: 0.0,
+        };
+        let mut update = mgr.update(&mut transfers);
+        update.view(&mut view, cap_pz, 0);
+        let evicted: Vec<u32> = update.finish().collect();
+        assert!(evicted.is_empty());
+
+        // Touch -Z while +Z is also in view: must evict +X (`s_px`), and `transfers` must be
+        // readable while iterating evicted slots.
+        let cap_nz = ViewKind::SphericalCap {
+            direction: na::Unit::new_normalize(-na::Vector3::z()),
+            half_angle: 0.0,
+        };
+        let mut update = mgr.update(&mut transfers);
+        update.view(&mut view, cap_pz, 0);
+        update.view(&mut view, cap_nz, 0);
+        let evicted_iter = update.finish();
+        assert_eq!(transfers, [Chunk::root(Face::Nz)]);
+        let evicted: Vec<u32> = evicted_iter.collect();
+        assert_eq!(evicted, [s_px]);
+
+        // Subsequent non-evicting update must report no evicted slots (no stale scratch data).
+        let mut update = mgr.update(&mut transfers);
+        update.view(&mut view, cap_pz, 0);
+        assert_eq!(update.finish().len(), 0);
     }
 }
