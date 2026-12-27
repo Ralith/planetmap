@@ -536,6 +536,46 @@ impl Coords {
         ]
     }
 
+    /// Coordinates sharing only a corner with this cell, in row-major `[(-x, -y), (+x, -y),
+    /// (-x, +y), (+x, +y)]` order (matching [`samples`](Self::samples)`(2)`).
+    ///
+    /// Returns `None` for any corner that lies on a cube corner, where only 3 cells meet.
+    pub fn diagonal_neighbors(&self, resolution: u32) -> [Option<Self>; 4] {
+        let Coords { x, y, face } = *self;
+        let max = resolution - 1;
+        let cross_edge = |edge: Edge, other: u32| {
+            let (neighboring_face, neighbor_edge, parallel_axis) = face.neighbors()[edge];
+            let other = if parallel_axis { other } else { max - other };
+            let (nx, ny) = match neighbor_edge {
+                Edge::Nx => (0, other),
+                Edge::Ny => (other, 0),
+                Edge::Px => (max, other),
+                Edge::Py => (other, max),
+            };
+            Coords {
+                x: nx,
+                y: ny,
+                face: neighboring_face,
+            }
+        };
+        let diag = |edge_x: Edge, nx: Option<u32>, edge_y: Edge, ny: Option<u32>| match (nx, ny) {
+            (Some(nx), Some(ny)) => Some(Coords { x: nx, y: ny, face }),
+            (None, Some(ny)) => Some(cross_edge(edge_x, ny)),
+            (Some(nx), None) => Some(cross_edge(edge_y, nx)),
+            (None, None) => None,
+        };
+        let nx = x.checked_sub(1);
+        let px = (x < max).then_some(x + 1);
+        let ny = y.checked_sub(1);
+        let py = (y < max).then_some(y + 1);
+        [
+            diag(Edge::Nx, nx, Edge::Ny, ny),
+            diag(Edge::Px, px, Edge::Ny, ny),
+            diag(Edge::Nx, nx, Edge::Py, py),
+            diag(Edge::Px, px, Edge::Py, py),
+        ]
+    }
+
     /// Select all `Coords` intersecting a cone opening towards `direction` with half-angle `theta`
     pub fn neighborhood(
         resolution: u32,

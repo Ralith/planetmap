@@ -114,6 +114,17 @@ impl Chunk {
         ]
     }
 
+    /// Chunks that share only a corner with this chunk, in row-major `[(-x, -y), (+x, -y),
+    /// (-x, +y), (+x, +y)]` order (matching [`samples`](Self::samples)`(2)`).
+    ///
+    /// Returns `None` for any corner that lies on a cube corner, where only 3 chunks meet.
+    pub fn diagonal_neighbors(&self) -> [Option<Self>; 4] {
+        let depth = self.depth;
+        self.coords
+            .diagonal_neighbors(self.resolution())
+            .map(|coords| coords.map(|coords| Chunk { coords, depth }))
+    }
+
     /// Length of one of this chunk's edges before mapping onto the sphere
     pub fn edge_length<N: RealField>(&self) -> N {
         Coords::edge_length(self.resolution())
@@ -266,6 +277,83 @@ mod test {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn diagonal_neighbors() {
+        let corner_coord = 1.0 / 3.0f64.sqrt();
+
+        // Depth 0: every corner of every root face is a cube corner -> all None
+        for face in Face::iter() {
+            assert_eq!(Chunk::root(face).diagonal_neighbors(), [None; 4]);
+        }
+
+        // Depths 1..=3: exhaustively verify every chunk across all 6 faces
+        for depth in 1..=3 {
+            let res = 1u32 << depth;
+            let mut none_count = 0usize;
+            for face in Face::iter() {
+                for y in 0..res {
+                    for x in 0..res {
+                        let chunk = Chunk {
+                            coords: Coords { x, y, face },
+                            depth,
+                        };
+                        let edge_neighbors = chunk.neighbors();
+                        let diag_neighbors = chunk.diagonal_neighbors();
+                        let corners: Vec<_> = chunk.samples::<f64>(2).collect();
+                        assert_eq!(corners.len(), 4);
+
+                        for (i, (&diag, &corner)) in diag_neighbors.iter().zip(&corners).enumerate()
+                        {
+                            match diag {
+                                Some(other) => {
+                                    assert_ne!(other, chunk);
+                                    assert!(!edge_neighbors.contains(&other));
+                                    // Must share the exact corner vertex at index `i`
+                                    let shared = other
+                                        .samples::<f64>(2)
+                                        .filter(|c| {
+                                            (c.into_inner() - corner.into_inner()).norm() < 1e-12
+                                        })
+                                        .count();
+                                    assert_eq!(
+                                        shared, 1,
+                                        "chunk {chunk:?} corner {i}: diagonal neighbor {other:?} does not share corner {corner:?}"
+                                    );
+                                    // Symmetry: `other` must list `chunk` among its diagonal neighbors
+                                    assert!(
+                                        other.diagonal_neighbors().contains(&Some(chunk)),
+                                        "chunk {chunk:?} corner {i}: diagonal neighbor {other:?} is not symmetric"
+                                    );
+                                }
+                                None => {
+                                    none_count += 1;
+                                    // Only cube corners have no diagonal neighbor
+                                    assert_abs_diff_eq!(
+                                        corner.x.abs(),
+                                        corner_coord,
+                                        epsilon = 1e-12
+                                    );
+                                    assert_abs_diff_eq!(
+                                        corner.y.abs(),
+                                        corner_coord,
+                                        epsilon = 1e-12
+                                    );
+                                    assert_abs_diff_eq!(
+                                        corner.z.abs(),
+                                        corner_coord,
+                                        epsilon = 1e-12
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 8 cube corners * 3 chunks meeting at each corner = 24
+            assert_eq!(none_count, 24);
         }
     }
 
