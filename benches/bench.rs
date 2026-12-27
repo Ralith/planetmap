@@ -29,42 +29,56 @@ fn face_coords(c: &mut Criterion) {
 }
 
 fn cache(c: &mut Criterion) {
-    use planetmap::cache::{View, ViewKind, MIN_UNIT_DELTA_SPLIT_FACTOR};
+    use planetmap::cache::{
+        slots_needed, Lod, SphericalCap, View, ViewParams, MIN_UNIT_DELTA_SPLIT_FACTOR,
+    };
 
-    let z_view = ViewKind::Perspective {
-        origin: na::Point3::from(na::Vector3::z()),
-        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+    let z_view = ViewParams {
+        max_depth: 12,
+        lod: Some(Lod {
+            origin: na::Point3::from(na::Vector3::z()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        }),
+        bounds: None,
     };
     let mut mgr = CacheManager::new(2048, Default::default());
     let mut view = View::with_capacity(2048);
     let mut transfers = Vec::with_capacity(2048);
-    mgr.update(&mut transfers).view(&mut view, z_view, 12);
+    mgr.update(&mut transfers).view(&mut view, z_view);
     resolve_transfers(&mut mgr, &mut transfers);
     c.bench_function("best-case update", move |b| {
         let mut transfers = Vec::with_capacity(2048);
-        b.iter(|| mgr.update(&mut transfers).view(&mut view, z_view, 12));
+        b.iter(|| mgr.update(&mut transfers).view(&mut view, z_view));
         transfers.clear();
     });
 
     let mut mgr = CacheManager::new(2048, Default::default());
     let mut view = View::with_capacity(2048);
-    mgr.update(&mut transfers).view(&mut view, z_view, 12);
+    mgr.update(&mut transfers).view(&mut view, z_view);
     resolve_transfers(&mut mgr, &mut transfers);
-    let diagonal1 = ViewKind::Perspective {
-        origin: na::Point3::from(-na::Vector3::new(1.0, 1.0, 1.0).normalize()),
-        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+    let diagonal1 = ViewParams {
+        max_depth: 12,
+        lod: Some(Lod {
+            origin: na::Point3::from(-na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        }),
+        bounds: None,
     };
-    let diagonal2 = ViewKind::Perspective {
-        origin: na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize()),
-        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+    let diagonal2 = ViewParams {
+        max_depth: 12,
+        lod: Some(Lod {
+            origin: na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        }),
+        bounds: None,
     };
     c.bench_function("worst-case update", move |b| {
         let mut which = true;
         b.iter(|| {
             if which {
-                mgr.update(&mut transfers).view(&mut view, diagonal1, 12);
+                mgr.update(&mut transfers).view(&mut view, diagonal1);
             } else {
-                mgr.update(&mut transfers).view(&mut view, diagonal2, 12);
+                mgr.update(&mut transfers).view(&mut view, diagonal2);
             }
             resolve_transfers(&mut mgr, &mut transfers);
             which = !which;
@@ -72,39 +86,47 @@ fn cache(c: &mut Criterion) {
         transfers.clear();
     });
 
-    let cap1 = ViewKind::SphericalCap {
-        direction: na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0)),
-        half_angle: 0.25,
-    };
-    let cap2 = ViewKind::SphericalCap {
-        direction: na::Unit::new_normalize(-na::Vector3::new(1.0, 1.0, 1.0)),
-        half_angle: 0.25,
-    };
     let cap_depth = 6;
-    let cap_slots = planetmap::cache::spherical_cap_slots_needed(0.25, cap_depth);
+    let cap1 = ViewParams {
+        max_depth: cap_depth,
+        lod: None,
+        bounds: Some(SphericalCap {
+            direction: na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0)),
+            half_angle: 0.25,
+        }),
+    };
+    let cap2 = ViewParams {
+        max_depth: cap_depth,
+        lod: None,
+        bounds: Some(SphericalCap {
+            direction: na::Unit::new_normalize(-na::Vector3::new(1.0, 1.0, 1.0)),
+            half_angle: 0.25,
+        }),
+    };
+    let cap_slots = slots_needed(cap_depth, None, Some(0.25));
     let mut mgr = CacheManager::new(cap_slots, Default::default());
     let mut view = View::with_capacity(cap_slots);
     let mut transfers = Vec::with_capacity(cap_slots);
-    mgr.update(&mut transfers).view(&mut view, cap1, cap_depth);
+    mgr.update(&mut transfers).view(&mut view, cap1);
     resolve_transfers(&mut mgr, &mut transfers);
     c.bench_function("spherical cap best-case update", move |b| {
         let mut transfers = Vec::with_capacity(cap_slots);
-        b.iter(|| mgr.update(&mut transfers).view(&mut view, cap1, cap_depth));
+        b.iter(|| mgr.update(&mut transfers).view(&mut view, cap1));
         transfers.clear();
     });
 
     let mut mgr = CacheManager::new(cap_slots, Default::default());
     let mut view = View::with_capacity(cap_slots);
     let mut transfers = Vec::with_capacity(cap_slots);
-    mgr.update(&mut transfers).view(&mut view, cap1, cap_depth);
+    mgr.update(&mut transfers).view(&mut view, cap1);
     resolve_transfers(&mut mgr, &mut transfers);
     c.bench_function("spherical cap worst-case update", move |b| {
         let mut which = true;
         b.iter(|| {
             if which {
-                mgr.update(&mut transfers).view(&mut view, cap1, cap_depth);
+                mgr.update(&mut transfers).view(&mut view, cap1);
             } else {
-                mgr.update(&mut transfers).view(&mut view, cap2, cap_depth);
+                mgr.update(&mut transfers).view(&mut view, cap2);
             }
             resolve_transfers(&mut mgr, &mut transfers);
             which = !which;
@@ -115,35 +137,42 @@ fn cache(c: &mut Criterion) {
     const EARTH_RADIUS: f64 = 6_371e3;
     let half_angle = 50e3 / EARTH_RADIUS;
     let dir = na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0));
-    let perspective = ViewKind::Perspective {
-        origin: na::Point3::from(dir.into_inner()),
-        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
-    };
-    let cap = ViewKind::SphericalCap {
-        direction: dir,
-        half_angle,
-    };
     let perspective_depth = 12;
     let cap_depth = 10;
-    let slots =
-        planetmap::cache::perspective_slots_needed(perspective_depth, MIN_UNIT_DELTA_SPLIT_FACTOR)
-            + planetmap::cache::spherical_cap_slots_needed(half_angle, cap_depth);
+    let perspective = ViewParams {
+        max_depth: perspective_depth,
+        lod: Some(Lod {
+            origin: na::Point3::from(dir.into_inner()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        }),
+        bounds: None,
+    };
+    let cap = ViewParams {
+        max_depth: cap_depth,
+        lod: None,
+        bounds: Some(SphericalCap {
+            direction: dir,
+            half_angle,
+        }),
+    };
+    let slots = slots_needed(perspective_depth, Some(MIN_UNIT_DELTA_SPLIT_FACTOR), None)
+        + slots_needed(cap_depth, None, Some(half_angle));
     let mut mgr = CacheManager::new(slots, Default::default());
     let mut main_view = View::with_capacity(slots);
     let mut cap_view = View::with_capacity(slots);
     let mut transfers = Vec::with_capacity(slots);
     {
         let mut update = mgr.update(&mut transfers);
-        update.view(&mut main_view, perspective, perspective_depth);
-        update.view(&mut cap_view, cap, cap_depth);
+        update.view(&mut main_view, perspective);
+        update.view(&mut cap_view, cap);
     }
     resolve_transfers(&mut mgr, &mut transfers);
     c.bench_function("perspective + 50km cap update", move |b| {
         let mut transfers = Vec::with_capacity(slots);
         b.iter(|| {
             let mut update = mgr.update(&mut transfers);
-            update.view(&mut main_view, perspective, perspective_depth);
-            update.view(&mut cap_view, cap, cap_depth);
+            update.view(&mut main_view, perspective);
+            update.view(&mut cap_view, cap);
         });
         transfers.clear();
     });
@@ -151,39 +180,52 @@ fn cache(c: &mut Criterion) {
     // Cycle across 4 orthogonal viewpoints in a 1.5x-sized cache so every update triggers partial
     // LRU eviction and reallocation.
     let evict_depth = 12;
-    let evict_slots =
-        planetmap::cache::perspective_slots_needed(evict_depth, MIN_UNIT_DELTA_SPLIT_FACTOR) * 3
-            / 2;
+    let evict_slots = slots_needed(evict_depth, Some(MIN_UNIT_DELTA_SPLIT_FACTOR), None) * 3 / 2;
     let mut mgr = CacheManager::new(evict_slots, Default::default());
     let mut view = View::with_capacity(evict_slots);
     let mut transfers = Vec::with_capacity(evict_slots);
     let views = [
-        ViewKind::Perspective {
-            origin: na::Point3::from(na::Vector3::x()),
-            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        ViewParams {
+            max_depth: evict_depth,
+            lod: Some(Lod {
+                origin: na::Point3::from(na::Vector3::x()),
+                split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+            }),
+            bounds: None,
         },
-        ViewKind::Perspective {
-            origin: na::Point3::from(na::Vector3::y()),
-            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        ViewParams {
+            max_depth: evict_depth,
+            lod: Some(Lod {
+                origin: na::Point3::from(na::Vector3::y()),
+                split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+            }),
+            bounds: None,
         },
-        ViewKind::Perspective {
-            origin: na::Point3::from(-na::Vector3::x()),
-            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        ViewParams {
+            max_depth: evict_depth,
+            lod: Some(Lod {
+                origin: na::Point3::from(-na::Vector3::x()),
+                split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+            }),
+            bounds: None,
         },
-        ViewKind::Perspective {
-            origin: na::Point3::from(-na::Vector3::y()),
-            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        ViewParams {
+            max_depth: evict_depth,
+            lod: Some(Lod {
+                origin: na::Point3::from(-na::Vector3::y()),
+                split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+            }),
+            bounds: None,
         },
     ];
     for &v in &views[..2] {
-        mgr.update(&mut transfers).view(&mut view, v, evict_depth);
+        mgr.update(&mut transfers).view(&mut view, v);
         resolve_transfers(&mut mgr, &mut transfers);
     }
     c.bench_function("evicting update", move |b| {
         let mut i = 0usize;
         b.iter(|| {
-            mgr.update(&mut transfers)
-                .view(&mut view, views[i & 3], evict_depth);
+            mgr.update(&mut transfers).view(&mut view, views[i & 3]);
             resolve_transfers(&mut mgr, &mut transfers);
             i += 1;
         });
