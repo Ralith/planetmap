@@ -99,6 +99,34 @@ pub struct SphericalCap {
     pub half_angle: f64,
 }
 
+impl SphericalCap {
+    /// Compute a bounding cap covering everything visible above the unit-sphere horizon from
+    /// `origin`, accounting for features up to `max_height` above the unit sphere (i.e. radius
+    /// `1.0 + max_height`).
+    ///
+    /// Assumes the planet occludes everything behind a sphere of radius `1.0`; if terrain can dip
+    /// below `1.0`, scale `origin` and `max_height` relative to the minimum occluding radius.
+    ///
+    /// Returns `None` if `origin` is at the planet center, `max_height` is `NaN`, or the
+    /// resulting cap covers the entire sphere.
+    pub fn horizon(origin: na::Point3<f64>, max_height: f64) -> Option<Self> {
+        if max_height.is_nan() {
+            return None;
+        }
+        let (direction, r) = na::Unit::try_new_and_get(origin.coords, 0.0)?;
+        let camera_angle = (1.0 / r.max(1.0)).acos();
+        let feature_angle = (1.0 / (1.0 + max_height.max(0.0))).acos();
+        let half_angle = camera_angle + feature_angle;
+        if half_angle >= std::f64::consts::PI || half_angle.is_nan() {
+            return None;
+        }
+        Some(Self {
+            direction,
+            half_angle,
+        })
+    }
+}
+
 /// Parameters for updating a [`View`], determining which chunks are selected.
 #[derive(Debug, Copy, Clone)]
 pub struct ViewParams {
@@ -1907,5 +1935,55 @@ mod test {
         let mut update = mgr.update(&mut transfers);
         update.view(&mut view, cap_pz);
         assert_eq!(update.finish().len(), 0);
+    }
+
+    #[test]
+    fn spherical_cap_horizon() {
+        use approx::assert_abs_diff_eq;
+
+        // Degenerate / invalid cases
+        assert!(SphericalCap::horizon(na::Point3::origin(), 0.0).is_none());
+        assert!(SphericalCap::horizon(na::Point3::new(0.0, 0.0, 2.0), f64::NAN).is_none());
+        assert!(
+            SphericalCap::horizon(na::Point3::new(0.0, 0.0, f64::INFINITY), f64::INFINITY)
+                .is_none()
+        );
+
+        // On surface with flat horizon: half_angle = 0
+        let cap = SphericalCap::horizon(na::Point3::new(0.0, 0.0, 1.0), 0.0).unwrap();
+        assert_eq!(cap.direction, na::Vector3::z_axis());
+        assert_abs_diff_eq!(cap.half_angle, 0.0, epsilon = 1e-12);
+
+        // Below surface clamps camera angle to 0
+        let cap = SphericalCap::horizon(na::Point3::new(0.0, 0.0, 0.5), 0.0).unwrap();
+        assert_abs_diff_eq!(cap.half_angle, 0.0, epsilon = 1e-12);
+
+        // Exact analytical values: r = 2 -> acos(0.5) = PI/3; max_height = 1 -> acos(0.5) = PI/3
+        let cap = SphericalCap::horizon(na::Point3::new(0.0, 0.0, 2.0), 0.0).unwrap();
+        assert_abs_diff_eq!(cap.half_angle, std::f64::consts::FRAC_PI_3, epsilon = 1e-12);
+
+        let cap = SphericalCap::horizon(na::Point3::new(0.0, 0.0, 2.0), 1.0).unwrap();
+        assert_abs_diff_eq!(
+            cap.half_angle,
+            2.0 * std::f64::consts::FRAC_PI_3,
+            epsilon = 1e-12
+        );
+
+        // Geometric tangency check: the line segment from camera at (0, 0, r) to a peak at radius
+        // `1 + h` and angle `cap.half_angle` must be tangent to the unit sphere (distance 1.0).
+        for &(r, h) in &[(1.01, 0.002), (1.5, 0.05), (3.0, 0.25)] {
+            let origin = na::Point3::new(0.0, 0.0, r);
+            let cap = SphericalCap::horizon(origin, h).unwrap();
+            let peak = na::Vector3::new(
+                (1.0 + h) * cap.half_angle.sin(),
+                0.0,
+                (1.0 + h) * cap.half_angle.cos(),
+            );
+            let a = origin.coords;
+            let ab = peak - a;
+            let t = (-a.dot(&ab) / ab.norm_squared()).clamp(0.0, 1.0);
+            let closest_dist = (a + ab * t).norm();
+            assert_abs_diff_eq!(closest_dist, 1.0, epsilon = 1e-12);
+        }
     }
 }
