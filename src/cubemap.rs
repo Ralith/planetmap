@@ -714,6 +714,41 @@ impl Coords {
     }
 }
 
+#[inline]
+fn area_jacobian(u: f64, v: f64, inv_r: f64) -> f64 {
+    dwarp(u) * dwarp(v) * inv_r * inv_r * inv_r
+}
+
+/// Compute the local unit-sphere direction `(wu/r, wv/r, 1/r)` in face space and the local
+/// spherical area Jacobian at face coordinates `(u, v)` in `[-1, 1]^2`.
+#[inline]
+pub(crate) fn direction_and_jacobian(u: f64, v: f64) -> (na::Vector3<f64>, f64) {
+    let wu = warp(u);
+    let wv = warp(v);
+    let inv_r = (wu * wu + wv * wv + 1.0).sqrt().recip();
+    let jacobian = area_jacobian(u, v, inv_r);
+    (na::Vector3::new(wu * inv_r, wv * inv_r, inv_r), jacobian)
+}
+
+/// Ratio of surface area on the unit sphere to cube-face area at an arbitrary unit direction
+/// `dir` (i.e. how much projecting a small cube-face patch onto the unit sphere scales its area).
+///
+/// Equals `chunk.spherical_area() / chunk.edge_length()^2` at a chunk's center. Because the
+/// cubemap projection is symmetric across faces, this function is continuous across cubemap face
+/// edges and cube corners, and its square root always lies in `[Chunk::MIN_WIDTH_FACTOR,
+/// Chunk::MAX_WIDTH_FACTOR]` (see [`crate::Chunk`]).
+pub fn area_factor(dir: &na::Unit<na::Vector3<f64>>) -> f64 {
+    let (ax, ay, az) = (dir.x.abs(), dir.y.abs(), dir.z.abs());
+    let (m, wu, wv) = if ax >= ay && ax >= az {
+        (ax, ay / ax, az / ax)
+    } else if ay >= az {
+        (ay, ax / ay, az / ay)
+    } else {
+        (az, ax / az, ay / az)
+    };
+    area_jacobian(unwarp(wu), unwarp(wv), m)
+}
+
 /// Distort a [-1..1] cube face coordinate such that, when projected onto a sphere, area is close
 /// to equal
 pub(crate) fn warp<N: SimdRealField + Copy>(x: N) -> N {
@@ -734,14 +769,14 @@ fn warp_ps<S: Simd, N: RealField + SimdElement, F: SimdFloat<S, Element = N>>(x:
 }
 
 /// Derivative of `warp`
-pub(crate) fn dwarp<N: RealField + Copy>(x: N) -> N {
+fn dwarp<N: RealField + Copy>(x: N) -> N {
     let x2 = x * x;
     (na::convert::<_, N>(0.61947217107) * x2 + na::convert::<_, N>(0.391640550579)) * x2
         + na::convert::<_, N>(0.745558715593)
 }
 
 /// Inverse of `warp`
-pub(crate) fn unwarp<N: RealField + Copy>(x: N) -> N {
+fn unwarp<N: RealField + Copy>(x: N) -> N {
     let x2 = x * x;
 
     // Approximate inverse using a numerically fit curve
@@ -1238,5 +1273,88 @@ mod test {
             Coords::from_vector(4096, &dir),
             Coords::neighborhood(4096, dir, 0.0).next().unwrap()
         );
+    }
+
+    #[test]
+    fn area_factor_matches_chunk_spherical_area() {
+        use crate::Chunk;
+
+        for depth in 0..=4 {
+            let res = 1u32 << depth;
+            for face in Face::iter() {
+                for y in 0..res {
+                    for x in 0..res {
+                        let chunk = Chunk {
+                            coords: Coords { x, y, face },
+                            depth,
+                        };
+                        let origin = chunk.origin::<f64>();
+                        let af = area_factor(&origin);
+                        let wf = af.sqrt();
+                        assert!(
+                            (Chunk::MIN_WIDTH_FACTOR..=Chunk::MAX_WIDTH_FACTOR).contains(&wf),
+                            "sqrt(area_factor) {wf} out of documented bounds for {chunk:?}"
+                        );
+                        let expected_area = af * chunk.edge_length::<f64>().powi(2);
+                        assert_relative_eq!(
+                            chunk.spherical_area(),
+                            expected_area,
+                            max_relative = 1e-11
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn area_factor_continuity_across_seams() {
+        use crate::Chunk;
+
+        let eps = 1e-6;
+        // Face edges: perturb across each edge between adjacent faces
+        for &t in &[-0.9, -0.5, 0.0, 0.37, 0.9] {
+            let on_edge = na::Unit::new_normalize(na::Vector3::new(1.0, t, 1.0));
+            let side_a = na::Unit::new_normalize(na::Vector3::new(1.0 + eps, t, 1.0));
+            let side_b = na::Unit::new_normalize(na::Vector3::new(1.0, t, 1.0 + eps));
+            let af = area_factor(&on_edge);
+            let af_a = area_factor(&side_a);
+            let af_b = area_factor(&side_b);
+            assert!((Chunk::MIN_WIDTH_FACTOR..=Chunk::MAX_WIDTH_FACTOR).contains(&af.sqrt()));
+            assert_abs_diff_eq!(af, af_a, epsilon = 1e-5);
+            assert_abs_diff_eq!(af, af_b, epsilon = 1e-5);
+            assert_abs_diff_eq!(af_a, af_b, epsilon = 1e-10);
+        }
+
+        // Cube corners: perturb into each of the 3 meeting faces
+        for &sx in &[-1.0, 1.0] {
+            for &sy in &[-1.0, 1.0] {
+                for &sz in &[-1.0, 1.0] {
+                    let corner = na::Unit::new_normalize(na::Vector3::new(sx, sy, sz));
+                    let af = area_factor(&corner);
+                    assert!(
+                        (Chunk::MIN_WIDTH_FACTOR..=Chunk::MAX_WIDTH_FACTOR).contains(&af.sqrt())
+                    );
+                    let af_x = area_factor(&na::Unit::new_normalize(na::Vector3::new(
+                        sx * (1.0 + eps),
+                        sy,
+                        sz,
+                    )));
+                    let af_y = area_factor(&na::Unit::new_normalize(na::Vector3::new(
+                        sx,
+                        sy * (1.0 + eps),
+                        sz,
+                    )));
+                    let af_z = area_factor(&na::Unit::new_normalize(na::Vector3::new(
+                        sx,
+                        sy,
+                        sz * (1.0 + eps),
+                    )));
+                    assert_abs_diff_eq!(af, af_x, epsilon = 1e-5);
+                    assert_abs_diff_eq!(af_x, af_y, epsilon = 1e-12);
+                    assert_abs_diff_eq!(af_y, af_z, epsilon = 1e-12);
+                }
+            }
+        }
     }
 }

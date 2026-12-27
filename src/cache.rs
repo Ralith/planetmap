@@ -84,7 +84,10 @@ pub enum ViewKind {
     ///
     /// Placing a vertex morph ramp `[d_start, d_end]` for depth `d` inside
     /// `[R_child + r_max_child, R_parent - r_max_parent]` guarantees that vertices finish morphing
-    /// before their parent merges and remain unmorphed while their own chunk is subdivided.
+    /// before their parent merges and remain unmorphed while their own chunk is subdivided. For a
+    /// tighter local-scale ramp evaluated at each vertex or corner direction `dir`, use
+    /// `cubemap::area_factor(&dir).sqrt()` ([`crate::cubemap::area_factor`]) in place of the
+    /// global `MIN_WIDTH_FACTOR` / `MAX_WIDTH_FACTOR` bounds.
     Perspective {
         /// Camera position in planet-centered unit-sphere coordinates.
         origin: na::Point3<f64>,

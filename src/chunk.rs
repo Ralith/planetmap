@@ -156,13 +156,11 @@ impl Chunk {
         let edge_length = self.edge_length::<f64>();
         let u = (f64::from(self.coords.x) + 0.5) * edge_length - 1.0;
         let v = (f64::from(self.coords.y) + 0.5) * edge_length - 1.0;
-        let wu = crate::cubemap::warp(u);
-        let wv = crate::cubemap::warp(v);
-        let r2 = wu * wu + wv * wv + 1.0;
-        let r = r2.sqrt();
-        let center = self.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
-        let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
-        (center, edge_length * edge_length * jacobian)
+        let (dir, jacobian) = crate::cubemap::direction_and_jacobian(u, v);
+        (
+            self.coords.face.basis() * dir,
+            edge_length * edge_length * jacobian,
+        )
     }
 
     /// Location of the center of this chunk on the surface of the sphere
@@ -542,14 +540,9 @@ mod test {
         let mut max_j = 0.0f64;
         for iy in 0..=STEPS {
             let v = f64::from(iy) / f64::from(STEPS);
-            let wv = crate::cubemap::warp(v);
-            let dwv = crate::cubemap::dwarp(v);
             for ix in 0..=STEPS {
                 let u = f64::from(ix) / f64::from(STEPS);
-                let wu = crate::cubemap::warp(u);
-                let dwu = crate::cubemap::dwarp(u);
-                let r2 = wu * wu + wv * wv + 1.0;
-                let j = dwu * dwv / (r2 * r2.sqrt());
+                let j = crate::cubemap::direction_and_jacobian(u, v).1;
                 min_j = min_j.min(j);
                 max_j = max_j.max(j);
             }
