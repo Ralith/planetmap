@@ -35,6 +35,17 @@ impl Default for Config {
     }
 }
 
+/// Minimum [`ViewKind::Perspective::split_factor`] that keeps LoD deltas across chunk edges at
+/// most 1 (except against hemisphere-culled root faces).
+///
+/// Equals `1.30 * sqrt(2.5) ≈ 2.0555`, just above the ~2.027 analytical minimum on the warped
+/// cubemap.
+///
+/// Callers using continuous distance-based geomorphing may want a higher value (for example
+/// `>= 3.0`) so that their vertex morph ramp `[d_start, d_end]` fits cleanly between a child
+/// chunk's outer corner distance and its parent's inner corner distance.
+pub const MIN_UNIT_DELTA_SPLIT_FACTOR: f64 = 2.055_480_479_109_446_6;
+
 /// Geometry of a [`View`], determining which chunks are selected
 #[derive(Debug, Copy, Clone)]
 #[non_exhaustive]
@@ -43,7 +54,48 @@ pub enum ViewKind {
     /// 1.0 units from the origin.
     ///
     /// Covers the entire sphere, subdividing chunks near `origin` up to the view's maximum depth.
-    Perspective { origin: na::Point3<f64> },
+    ///
+    /// # Split predicate
+    ///
+    /// A chunk at `depth < max_depth` subdivides if and only if both:
+    ///
+    /// 1. Its center lies on the camera-facing hemisphere: `center.dot(origin) >= 0.0`, where
+    ///    `center = chunk.origin::<f64>()`.
+    /// 2. The squared Euclidean distance from `center` to `origin` is at most
+    ///    `split_factor^2 * chunk.spherical_area()` (equivalently,
+    ///    `||center - origin|| <= split_factor * sqrt(chunk.spherical_area())`).
+    ///
+    /// ## Geomorphing bounds
+    ///
+    /// Writing `width = sqrt(chunk.spherical_area())`, the split test is center-based with
+    /// threshold `R = split_factor * width`, and every point on a chunk lies within
+    /// `r_max <= Chunk::MAX_CORNER_RATIO * width` of its center:
+    ///
+    /// - When a parent chunk at depth `d - 1` does **not** subdivide, every point on it is at
+    ///   distance at least
+    ///   `R_parent - r_max_parent >= (split_factor - Chunk::MAX_CORNER_RATIO) * width_parent`,
+    ///   which is at least
+    ///   `(split_factor - Chunk::MAX_CORNER_RATIO) * edge_length(d - 1) * Chunk::MIN_WIDTH_FACTOR`.
+    /// - When a child chunk at depth `d` **does** subdivide, every point on it is at distance at
+    ///   most
+    ///   `R_child + r_max_child <= (split_factor + Chunk::MAX_CORNER_RATIO) * width_child`,
+    ///   which is at most
+    ///   `(split_factor + Chunk::MAX_CORNER_RATIO) * edge_length(d) * Chunk::MAX_WIDTH_FACTOR`.
+    ///
+    /// Placing a vertex morph ramp `[d_start, d_end]` for depth `d` inside
+    /// `[R_child + r_max_child, R_parent - r_max_parent]` guarantees that vertices finish morphing
+    /// before their parent merges and remain unmorphed while their own chunk is subdivided.
+    Perspective {
+        /// Camera position in planet-centered unit-sphere coordinates.
+        origin: na::Point3<f64>,
+        /// Subdivision distance threshold in units of `sqrt(chunk.spherical_area())`.
+        ///
+        /// Larger values subdivide farther from `origin`, increasing detail and slot usage as
+        /// `O(split_factor^2)` per depth. Values below `~2.027` may produce LoD deltas greater
+        /// than 1 across chunk edges; use at least [`MIN_UNIT_DELTA_SPLIT_FACTOR`] to keep edge
+        /// LoD deltas `<= 1`.
+        split_factor: f64,
+    },
     /// Uniform-depth region covering a spherical cap centered on `direction` with angular radius
     /// `half_angle` (in radians).
     ///
@@ -54,20 +106,54 @@ pub enum ViewKind {
     },
 }
 
-/// Number of slots needed to represent maximum detail for a single worst-case perspective
-/// viewpoint at or above the unit sphere's surface
-pub fn perspective_slots_needed(max_depth: u8) -> usize {
-    // Upper bound derived from `needs_subdivision`: for depth >= 4, the warp-compensated
-    // subdivision ellipse has constant area in cubemap space and encloses at most 17 chunk
-    // centers per depth (17 * 4 = 68 children per level) across all viewpoints and lattice
-    // alignments on the unit sphere.
-    match max_depth {
-        0 => 6,
-        1 => 26,
-        2 => 78,
-        3 => 138,
-        d => 186 + 68 * (d as usize - 4),
+/// Lower bound on the local spherical surface area factor on `[-1, 1]^2`, attained at face edge
+/// midpoints `(±1, 0)` and `(0, ±1)` where it equals ~0.4630495.
+const MIN_AREA_FACTOR: f64 = Chunk::MIN_WIDTH_FACTOR * Chunk::MIN_WIDTH_FACTOR;
+
+/// Upper bound on the number of slots needed to represent maximum detail for a single worst-case
+/// [`ViewKind::Perspective`] viewpoint at or above the unit sphere's surface with the given
+/// `max_depth` and `split_factor`.
+///
+/// Scales conservatively as `O(split_factor^2)` per depth level.
+pub fn perspective_slots_needed(max_depth: u8, split_factor: f64) -> usize {
+    // The 6 depth-0 root faces are always visited.
+    let mut total_slots = 6usize;
+    if max_depth == 0 || split_factor <= 0.0 || split_factor.is_nan() {
+        return total_slots;
     }
+
+    // For each parent depth `d < max_depth`, bound the number of chunks whose centers satisfy both
+    // `center.dot(origin) >= 0` and `||center - origin|| <= split_factor * L_d * sqrt(J)`.
+    //
+    // For any viewpoint `origin` with `||origin|| >= 1`, the worst case is on the unit sphere
+    // (`||origin|| == 1`). Every point of every subdivided depth-`d` chunk lies within Euclidean
+    // chord distance `r_bound = min(2, min(sqrt(2), split_factor * L_d * Chunk::MAX_WIDTH_FACTOR) +
+    // c_max(d))` of `origin`. By Archimedes' hat-box theorem, that spherical cap has exact surface
+    // area `PI * r_bound^2`, and each disjoint chunk at depth `d` has spherical area at least
+    // `MIN_AREA_FACTOR * L_d^2`. Each subdivided parent adds 4 child slots at depth `d + 1`.
+    for d in 0..max_depth {
+        let parent_cap = if d == 0 {
+            // At most 5 root faces can satisfy `center.dot(origin) >= 0` for `||origin|| >= 1`.
+            5usize
+        } else {
+            6usize.checked_shl(2 * u32::from(d)).unwrap_or(usize::MAX)
+        };
+        let edge_length = 2.0_f64.powi(1 - i32::from(d));
+        let r_center =
+            (split_factor * edge_length * Chunk::MAX_WIDTH_FACTOR).min(std::f64::consts::SQRT_2);
+        let c_max = 2.0 * (0.5 * max_chunk_radius(d)).sin();
+        let r_bound = (r_center + c_max).min(2.0);
+        let cap_area = std::f64::consts::PI * r_bound * r_bound;
+        let min_chunk_area = MIN_AREA_FACTOR * edge_length * edge_length;
+        let count = (cap_area / min_chunk_area).floor();
+        let subdivided = if count >= parent_cap as f64 {
+            parent_cap
+        } else {
+            count as usize
+        };
+        total_slots = total_slots.saturating_add(subdivided.saturating_mul(4));
+    }
+    total_slots
 }
 
 /// Upper bound on the bounding-cap angular radius (in radians) of any chunk at `depth`.
@@ -87,10 +173,6 @@ pub fn spherical_cap_slots_needed(half_angle: f64, max_depth: u8) -> usize {
     if half_angle < 0.0 || half_angle.is_nan() {
         return 0;
     }
-
-    // Minimum surface area element `dwarp(u) * dwarp(v) / (warp(u)^2 + warp(v)^2 + 1)^(3/2)` on
-    // [-1, 1]^2, attained at face edge midpoints (±1, 0) and (0, ±1) where it equals ~0.4630495.
-    const MIN_AREA_FACTOR: f64 = 0.463049;
 
     let mut total_slots = 0usize;
     for d in 0..=max_depth {
@@ -281,10 +363,15 @@ impl Manager {
         let walk_id = self.next_walk_id();
 
         let needs_neighborhood = match kind {
-            ViewKind::Perspective { origin } => {
+            ViewKind::Perspective {
+                origin,
+                split_factor,
+            } => {
+                let effective_max_depth = if split_factor > 0.0 { max_depth } else { 0 };
                 let ctx = PerspectiveWalk {
                     origin,
-                    max_depth,
+                    split_factor_sq: split_factor * split_factor,
+                    max_depth: effective_max_depth,
                     walk_id,
                     dedup,
                 };
@@ -415,7 +502,7 @@ impl Manager {
 
         let subdivide = chunk.chunk.depth < ctx.max_depth && {
             let bounds = bounds.unwrap_or_else(|| SubdivisionBounds::new(&chunk.chunk));
-            bounds.contains(&ctx.origin)
+            bounds.contains(&ctx.origin, ctx.split_factor_sq)
         };
         if !subdivide {
             if chunk.renderable {
@@ -552,6 +639,7 @@ impl Manager {
 
 struct PerspectiveWalk {
     origin: na::Point3<f64>,
+    split_factor_sq: f64,
     max_depth: u8,
     walk_id: u32,
     dedup: bool,
@@ -751,53 +839,37 @@ struct ChunkState {
 #[derive(Copy, Clone)]
 struct SubdivisionBounds {
     center: na::Vector3<f64>,
-    threshold_sq: f64,
+    /// Local spherical area `edge_length^2 * J` at `center`.
+    area: f64,
 }
 
 impl SubdivisionBounds {
     fn new(chunk: &Chunk) -> Self {
-        // On a flat grid of squares of side L, a threshold of R = (sqrt(10) / 2) * L (i.e. R^2 = 2.5 *
-        // L^2, half-angle atan2(1, sqrt(10))) prevents LoD deltas > 1 across edges. On the warped
-        // cubemap sphere, we scale L by the local spherical area factor sqrt(J) so detail is uniform
-        // across the planet, multiplied by 1.30 (just above the ~1.282 analytical minimum required to
-        // keep LoD deltas <= 1 despite edge anisotropy and corner shear).
-        const SCALE_SQ: f64 = 1.30 * 1.30;
-
-        let edge_length = chunk.edge_length::<f64>();
-        let u = (f64::from(chunk.coords.x) + 0.5) * edge_length - 1.0;
-        let v = (f64::from(chunk.coords.y) + 0.5) * edge_length - 1.0;
-        let wu = crate::cubemap::warp(u);
-        let wv = crate::cubemap::warp(v);
-        let r2 = wu * wu + wv * wv + 1.0;
-        let r = r2.sqrt();
-        let center = chunk.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
-        let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
-        let threshold_sq = 2.5 * SCALE_SQ * edge_length * edge_length * jacobian;
-
-        Self {
-            center,
-            threshold_sq,
-        }
+        let (center, area) = chunk.center_and_area();
+        Self { center, area }
     }
 
     #[inline]
-    fn contains(&self, viewpoint: &na::Point3<f64>) -> bool {
+    fn contains(&self, viewpoint: &na::Point3<f64>, split_factor_sq: f64) -> bool {
         self.center.dot(&viewpoint.coords) >= 0.0
-            && (self.center - viewpoint.coords).norm_squared() <= self.threshold_sq
+            && (self.center - viewpoint.coords).norm_squared() <= self.area * split_factor_sq
     }
-}
-
-#[cfg(test)]
-fn needs_subdivision(chunk: &Chunk, viewpoint: &na::Point3<f64>) -> bool {
-    SubdivisionBounds::new(chunk).contains(viewpoint)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
 
+    fn needs_subdivision(chunk: &Chunk, viewpoint: &na::Point3<f64>, split_factor: f64) -> bool {
+        split_factor > 0.0
+            && SubdivisionBounds::new(chunk).contains(viewpoint, split_factor * split_factor)
+    }
+
     fn perspective(origin: na::Point3<f64>) -> ViewKind {
-        ViewKind::Perspective { origin }
+        ViewKind::Perspective {
+            origin,
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
+        }
     }
 
     fn update_single(
@@ -830,42 +902,152 @@ mod test {
 
     #[test]
     fn slots_needed() {
+        assert_eq!(perspective_slots_needed(12, 0.0), 6);
+        assert_eq!(perspective_slots_needed(12, -1.0), 6);
+        assert_eq!(perspective_slots_needed(12, f64::NAN), 6);
+        assert_eq!(perspective_slots_needed(0, MIN_UNIT_DELTA_SPLIT_FACTOR), 6);
+        // Infinite split_factor saturates at full hemisphere/tree upper bound
+        assert!(perspective_slots_needed(3, f64::INFINITY) >= 6 + 5 * 4);
+
         let viewpoints = [
+            // Cube corner
             na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+            // Face edge
             na::Point3::from(na::Vector3::new(0.0, 1.0, 1.0).normalize()),
+            // Face center
             na::Point3::from(na::Vector3::new(0.0, 0.0, 1.0)),
+            // Irregular surface viewpoints
             na::Point3::from(na::Vector3::new(0.2873, 1.0, 1.0).normalize()),
             na::Point3::from(na::Vector3::new(0.66, 0.66, 1.0).normalize()),
             na::Point3::from(na::Vector3::new(0.25, 0.75, 1.0).normalize()),
             na::Point3::from(na::Vector3::new(0.0, 0.99, 1.0).normalize()),
+            // High orbit above face center, edge, and corner
+            na::Point3::from(na::Vector3::new(0.0, 0.0, 1.0) * 1.5),
+            na::Point3::from(na::Vector3::new(0.0, 1.0, 1.0).normalize() * 2.0),
+            na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize() * 3.0),
         ];
-        for max_depth in 0..=12 {
-            let needed = perspective_slots_needed(max_depth);
-            let mut max_transfers = 0;
-            for &viewpoint in &viewpoints {
-                let mut mgr = Manager::new(2048, Config::default());
-                let mut view = View::new();
-                let mut transfers = Vec::new();
-                update_single(
-                    &mut mgr,
-                    &mut view,
-                    perspective(viewpoint),
-                    max_depth,
-                    &mut transfers,
-                );
-                assert!(
-                    transfers.len() <= needed,
-                    "max_depth={max_depth}, viewpoint={viewpoint:?}: needed {needed}, got {}",
-                    transfers.len()
-                );
-                max_transfers = max_transfers.max(transfers.len());
+        let factors = [
+            0.5,
+            1.0,
+            MIN_UNIT_DELTA_SPLIT_FACTOR,
+            MIN_UNIT_DELTA_SPLIT_FACTOR * 1.5,
+            MIN_UNIT_DELTA_SPLIT_FACTOR * 2.0,
+        ];
+
+        for &split_factor in &factors {
+            for max_depth in 0..=10 {
+                let needed = perspective_slots_needed(max_depth, split_factor);
+                let mut max_transfers = 0;
+                for &viewpoint in &viewpoints {
+                    let kind = ViewKind::Perspective {
+                        origin: viewpoint,
+                        split_factor,
+                    };
+                    // Stream to full convergence in a cache sized strictly to `needed`
+                    let mut mgr = Manager::new(needed, Config::default());
+                    let mut view = View::new();
+                    let mut transfers = Vec::new();
+                    update_single(&mut mgr, &mut view, kind, max_depth, &mut transfers);
+                    assert!(
+                        transfers.len() <= needed,
+                        "split_factor={split_factor}, max_depth={max_depth}, viewpoint={viewpoint:?}: needed {needed}, got {}",
+                        transfers.len()
+                    );
+                    max_transfers = max_transfers.max(transfers.len());
+                    for chunk in transfers.drain(..) {
+                        let slot = mgr.allocate(chunk).unwrap();
+                        mgr.release(slot);
+                    }
+                    update_single(&mut mgr, &mut view, kind, max_depth, &mut transfers);
+                    assert!(
+                        transfers.is_empty(),
+                        "split_factor={split_factor}, max_depth={max_depth}, viewpoint={viewpoint:?}: did not converge in {needed} slots"
+                    );
+                }
+                // Verify the bound stays reasonably tight (within 2.5x of observed max for
+                // deep levels at >= default split_factor)
+                if max_depth >= 4 && split_factor >= MIN_UNIT_DELTA_SPLIT_FACTOR {
+                    assert!(
+                        needed <= max_transfers * 5 / 2,
+                        "split_factor={split_factor}, max_depth={max_depth}: bound {needed} is too loose for observed max {max_transfers}"
+                    );
+                }
             }
-            // Verify the bound is reasonably tight (within 10% of observed max)
-            assert!(
-                needed <= max_transfers + max_transfers / 10,
-                "max_depth={max_depth}: bound {needed} is too loose for observed max {max_transfers}"
-            );
         }
+    }
+
+    #[test]
+    fn perspective_split_factor_edge_cases_and_multi_view() {
+        // Non-positive or NaN split_factor disables subdivision (only the 6 root faces)
+        for &bad_factor in &[0.0, -1.0, f64::NAN] {
+            let mut mgr = Manager::new(6, Config::default());
+            let mut view = View::new();
+            let mut transfers = Vec::new();
+            let kind = ViewKind::Perspective {
+                origin: na::Point3::from(na::Vector3::z()),
+                split_factor: bad_factor,
+            };
+            update_single(&mut mgr, &mut view, kind, 8, &mut transfers);
+            assert_eq!(transfers.len(), 6);
+            assert!(transfers.iter().all(|c| c.depth == 0));
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+            update_single(&mut mgr, &mut view, kind, 8, &mut transfers);
+            assert!(transfers.is_empty());
+            assert_eq!(view.renderable().len(), 6);
+        }
+
+        // Two perspective views with different split factors sharing one Manager
+        let depth = 6;
+        let hi_factor = MIN_UNIT_DELTA_SPLIT_FACTOR * 1.5;
+        let lo_factor = 1.0;
+        let slots =
+            perspective_slots_needed(depth, hi_factor) + perspective_slots_needed(depth, lo_factor);
+        let mut mgr = Manager::new(
+            slots,
+            Config {
+                max_neighbor_delta: 4,
+            },
+        );
+        let mut hi_view = View::new();
+        let mut lo_view = View::new();
+        let mut transfers = Vec::new();
+        let origin = na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize());
+        let hi_kind = ViewKind::Perspective {
+            origin,
+            split_factor: hi_factor,
+        };
+        let lo_kind = ViewKind::Perspective {
+            origin,
+            split_factor: lo_factor,
+        };
+
+        loop {
+            {
+                let mut update = mgr.update(&mut transfers);
+                update.view(&mut hi_view, hi_kind, depth);
+                update.view(&mut lo_view, lo_kind, depth);
+            }
+            assert_neighborhood_invariant(&mgr, &hi_view, false);
+            assert_neighborhood_invariant(&mgr, &lo_view, false);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert_neighborhood_invariant(&mgr, &hi_view, true);
+        assert_neighborhood_invariant(&mgr, &lo_view, true);
+        assert!(
+            hi_view.renderable().len() > lo_view.renderable().len(),
+            "higher split_factor ({hi_factor}) should render more chunks than lower ({lo_factor}): {} vs {}",
+            hi_view.renderable().len(),
+            lo_view.renderable().len()
+        );
     }
 
     #[test]
@@ -1000,7 +1182,8 @@ mod test {
         // Verify that a chunk containing the viewpoint gets subdivided
         assert!(needs_subdivision(
             &chunk,
-            &na::Point3::from(chunk.direction(&[0.5; 2].into()).into_inner())
+            &na::Point3::from(chunk.direction(&[0.5; 2].into()).into_inner()),
+            MIN_UNIT_DELTA_SPLIT_FACTOR,
         ));
     }
 
@@ -1046,7 +1229,10 @@ mod test {
         let config = Config {
             max_neighbor_delta: 4,
         };
-        let mut mgr = Manager::new(perspective_slots_needed(max_depth), config);
+        let mut mgr = Manager::new(
+            perspective_slots_needed(max_depth, MIN_UNIT_DELTA_SPLIT_FACTOR),
+            config,
+        );
         let mut view = View::new();
         let dir = na::Vector3::new(1e-3f64, 1.0, 1e-3).normalize();
         let kind = perspective(na::Point3::from(dir * (1.0 + 3000.0 / 6_371_000.0)));
@@ -1089,7 +1275,7 @@ mod test {
 
         for &(max_depth, max_neighbor_delta, batch_size) in &[(6, 4, 7), (10, 2, usize::MAX)] {
             let config = Config { max_neighbor_delta };
-            let slots = perspective_slots_needed(max_depth);
+            let slots = perspective_slots_needed(max_depth, MIN_UNIT_DELTA_SPLIT_FACTOR);
             let mut mgr = Manager::new(slots, config);
             let mut view = View::new();
             let mut transfer = Vec::new();
@@ -1114,7 +1300,8 @@ mod test {
                     assert_neighborhood_invariant(&mgr, &view, true);
                     for &(chunk, n, _) in view.renderable() {
                         assert!(
-                            chunk.depth == max_depth || !needs_subdivision(&chunk, &viewpoint),
+                            chunk.depth == max_depth
+                                || !needs_subdivision(&chunk, &viewpoint, MIN_UNIT_DELTA_SPLIT_FACTOR),
                             "cache ran out of slots before reaching target LoD for {viewpoint:?} at max_depth={max_depth}"
                         );
                         for (edge, neighbor) in Edge::iter().zip(chunk.neighbors().iter()) {
@@ -1274,6 +1461,7 @@ mod test {
         let dir = na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0));
         let main_kind = ViewKind::Perspective {
             origin: na::Point3::from(dir.into_inner()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         };
         let minimap_kind = ViewKind::SphericalCap {
             direction: dir,
@@ -1330,7 +1518,7 @@ mod test {
         // Tight cache that can hold one perspective view at depth 4, or one cap, but not two
         // antipodal views simultaneously without evicting an inactive one.
         let depth = 4;
-        let slots = perspective_slots_needed(depth);
+        let slots = perspective_slots_needed(depth, MIN_UNIT_DELTA_SPLIT_FACTOR);
         let mut mgr = Manager::new(slots, Config::default());
         let mut view_a = View::new();
         let mut view_b = View::new();
@@ -1338,9 +1526,11 @@ mod test {
 
         let kind_a = ViewKind::Perspective {
             origin: na::Point3::from(na::Vector3::z()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         };
         let kind_b = ViewKind::Perspective {
             origin: na::Point3::from(-na::Vector3::z()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         };
 
         // Fully populate view_a

@@ -29,10 +29,11 @@ fn face_coords(c: &mut Criterion) {
 }
 
 fn cache(c: &mut Criterion) {
-    use planetmap::cache::{View, ViewKind};
+    use planetmap::cache::{View, ViewKind, MIN_UNIT_DELTA_SPLIT_FACTOR};
 
     let z_view = ViewKind::Perspective {
         origin: na::Point3::from(na::Vector3::z()),
+        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
     };
     let mut mgr = CacheManager::new(2048, Default::default());
     let mut view = View::with_capacity(2048);
@@ -51,9 +52,11 @@ fn cache(c: &mut Criterion) {
     resolve_transfers(&mut mgr, &mut transfers);
     let diagonal1 = ViewKind::Perspective {
         origin: na::Point3::from(-na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
     };
     let diagonal2 = ViewKind::Perspective {
         origin: na::Point3::from(na::Vector3::new(1.0, 1.0, 1.0).normalize()),
+        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
     };
     c.bench_function("worst-case update", move |b| {
         let mut which = true;
@@ -114,6 +117,7 @@ fn cache(c: &mut Criterion) {
     let dir = na::Unit::new_normalize(na::Vector3::new(1.0, 1.0, 1.0));
     let perspective = ViewKind::Perspective {
         origin: na::Point3::from(dir.into_inner()),
+        split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
     };
     let cap = ViewKind::SphericalCap {
         direction: dir,
@@ -121,8 +125,9 @@ fn cache(c: &mut Criterion) {
     };
     let perspective_depth = 12;
     let cap_depth = 10;
-    let slots = planetmap::cache::perspective_slots_needed(perspective_depth)
-        + planetmap::cache::spherical_cap_slots_needed(half_angle, cap_depth);
+    let slots =
+        planetmap::cache::perspective_slots_needed(perspective_depth, MIN_UNIT_DELTA_SPLIT_FACTOR)
+            + planetmap::cache::spherical_cap_slots_needed(half_angle, cap_depth);
     let mut mgr = CacheManager::new(slots, Default::default());
     let mut main_view = View::with_capacity(slots);
     let mut cap_view = View::with_capacity(slots);
@@ -146,22 +151,28 @@ fn cache(c: &mut Criterion) {
     // Cycle across 4 orthogonal viewpoints in a 1.5x-sized cache so every update triggers partial
     // LRU eviction and reallocation.
     let evict_depth = 12;
-    let evict_slots = planetmap::cache::perspective_slots_needed(evict_depth) * 3 / 2;
+    let evict_slots =
+        planetmap::cache::perspective_slots_needed(evict_depth, MIN_UNIT_DELTA_SPLIT_FACTOR) * 3
+            / 2;
     let mut mgr = CacheManager::new(evict_slots, Default::default());
     let mut view = View::with_capacity(evict_slots);
     let mut transfers = Vec::with_capacity(evict_slots);
     let views = [
         ViewKind::Perspective {
             origin: na::Point3::from(na::Vector3::x()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         },
         ViewKind::Perspective {
             origin: na::Point3::from(na::Vector3::y()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         },
         ViewKind::Perspective {
             origin: na::Point3::from(-na::Vector3::x()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         },
         ViewKind::Perspective {
             origin: na::Point3::from(-na::Vector3::y()),
+            split_factor: MIN_UNIT_DELTA_SPLIT_FACTOR,
         },
     ];
     for &v in &views[..2] {
