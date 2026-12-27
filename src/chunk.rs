@@ -16,6 +16,18 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// Lower bound on `sqrt(self.spherical_area()) / self.edge_length()`, attained at face edge
+    /// midpoints.
+    pub const MIN_WIDTH_FACTOR: f64 = 0.680_477;
+
+    /// Upper bound on `sqrt(self.spherical_area()) / self.edge_length()`, attained at cube
+    /// corners.
+    pub const MAX_WIDTH_FACTOR: f64 = 0.770_64;
+
+    /// Upper bound on the Euclidean distance from a chunk's center ([`origin`](Self::origin)) to
+    /// any of its corners, divided by `sqrt(self.spherical_area())`, attained near cube corners.
+    pub const MAX_CORNER_RATIO: f64 = 0.931;
+
     /// The top-level chunk corresponding to a particular cubemap face
     pub fn root(face: Face) -> Self {
         Self {
@@ -128,6 +140,29 @@ impl Chunk {
     /// Length of one of this chunk's edges before mapping onto the sphere
     pub fn edge_length<N: RealField>(&self) -> N {
         Coords::edge_length(self.resolution())
+    }
+
+    /// Approximate surface area of this chunk on the unit sphere (in steradians), evaluated via
+    /// the local area Jacobian at the chunk's center
+    ///
+    /// Its square root (the side length of an equal-area square on the unit sphere) always lies
+    /// within `[edge_length * Self::MIN_WIDTH_FACTOR, edge_length * Self::MAX_WIDTH_FACTOR]`.
+    pub fn spherical_area(&self) -> f64 {
+        self.center_and_area().1
+    }
+
+    /// Unit-sphere center and local spherical area (`edge_length^2 * J`) of this chunk.
+    pub(crate) fn center_and_area(&self) -> (na::Vector3<f64>, f64) {
+        let edge_length = self.edge_length::<f64>();
+        let u = (f64::from(self.coords.x) + 0.5) * edge_length - 1.0;
+        let v = (f64::from(self.coords.y) + 0.5) * edge_length - 1.0;
+        let wu = crate::cubemap::warp(u);
+        let wv = crate::cubemap::warp(v);
+        let r2 = wu * wu + wv * wv + 1.0;
+        let r = r2.sqrt();
+        let center = self.coords.face.basis() * na::Vector3::new(wu / r, wv / r, 1.0 / r);
+        let jacobian = crate::cubemap::dwarp(u) * crate::cubemap::dwarp(v) / (r2 * r);
+        (center, edge_length * edge_length * jacobian)
     }
 
     /// Location of the center of this chunk on the surface of the sphere
@@ -494,6 +529,95 @@ mod test {
         assert_eq!(
             leaf.path().collect::<Vec<_>>(),
             [leaf, leaf.parent().unwrap()]
+        );
+    }
+
+    #[test]
+    fn width_factor_bounds() {
+        // Directly validate `Chunk::MIN_WIDTH_FACTOR` and `Chunk::MAX_WIDTH_FACTOR` over [0, 1]^2
+        // including exact boundary points (edge midpoints and cube corners), which covers [-1, 1]^2
+        // by symmetry.
+        const STEPS: u32 = 256;
+        let mut min_j = f64::INFINITY;
+        let mut max_j = 0.0f64;
+        for iy in 0..=STEPS {
+            let v = f64::from(iy) / f64::from(STEPS);
+            let wv = crate::cubemap::warp(v);
+            let dwv = crate::cubemap::dwarp(v);
+            for ix in 0..=STEPS {
+                let u = f64::from(ix) / f64::from(STEPS);
+                let wu = crate::cubemap::warp(u);
+                let dwu = crate::cubemap::dwarp(u);
+                let r2 = wu * wu + wv * wv + 1.0;
+                let j = dwu * dwv / (r2 * r2.sqrt());
+                min_j = min_j.min(j);
+                max_j = max_j.max(j);
+            }
+        }
+        let min_sqrt_j = min_j.sqrt();
+        let max_sqrt_j = max_j.sqrt();
+        assert!(
+            (Chunk::MIN_WIDTH_FACTOR..Chunk::MIN_WIDTH_FACTOR + 1e-5).contains(&min_sqrt_j),
+            "Chunk::MIN_WIDTH_FACTOR ({}) does not tightly bound min sqrt(J) ({min_sqrt_j})",
+            Chunk::MIN_WIDTH_FACTOR
+        );
+        assert!(
+            max_sqrt_j <= Chunk::MAX_WIDTH_FACTOR && max_sqrt_j > Chunk::MAX_WIDTH_FACTOR - 1e-5,
+            "Chunk::MAX_WIDTH_FACTOR ({}) does not tightly bound max sqrt(J) ({max_sqrt_j})",
+            Chunk::MAX_WIDTH_FACTOR
+        );
+
+        let depth = 6;
+        let res = 1u32 << depth;
+        for y in 0..res {
+            for x in 0..res {
+                let chunk = Chunk {
+                    coords: Coords {
+                        x,
+                        y,
+                        face: Face::Pz,
+                    },
+                    depth,
+                };
+                let edge_length = chunk.edge_length::<f64>();
+                let width = chunk.spherical_area().sqrt();
+                assert!(width >= edge_length * Chunk::MIN_WIDTH_FACTOR);
+                assert!(width <= edge_length * Chunk::MAX_WIDTH_FACTOR);
+            }
+        }
+    }
+
+    #[test]
+    fn corner_ratio_bounds() {
+        let depth = 6;
+        let res = 1u32 << depth;
+        let mut max_corner_ratio = 0.0f64;
+        for y in 0..res {
+            for x in 0..res {
+                let chunk = Chunk {
+                    coords: Coords {
+                        x,
+                        y,
+                        face: Face::Pz,
+                    },
+                    depth,
+                };
+                let width = chunk.spherical_area().sqrt();
+                let center = chunk.origin::<f64>().into_inner();
+                for &(cx, cy) in &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    let corner = chunk
+                        .direction::<f64>(&na::Point2::new(cx, cy))
+                        .into_inner();
+                    let ratio = (corner - center).norm() / width;
+                    max_corner_ratio = max_corner_ratio.max(ratio);
+                }
+            }
+        }
+        assert!(
+            max_corner_ratio <= Chunk::MAX_CORNER_RATIO
+                && max_corner_ratio > Chunk::MAX_CORNER_RATIO - 1e-2,
+            "Chunk::MAX_CORNER_RATIO ({}) does not tightly bound max corner ratio ({max_corner_ratio})",
+            Chunk::MAX_CORNER_RATIO
         );
     }
 }
