@@ -196,46 +196,39 @@ pub fn slots_needed(max_depth: u8, split_factor: Option<f64>, half_angle: Option
         return total_slots;
     }
 
-    let Some(split_factor) = split_factor else {
-        // Uniform subdivision to `max_depth` within `half_angle` (or the full sphere).
-        for d in 1..=max_depth {
-            let level_cap = 6usize.checked_shl(2 * u32::from(d)).unwrap_or(usize::MAX);
-            total_slots = total_slots.saturating_add(cap_slots(d, level_cap));
+    if let Some(k) = split_factor {
+        if k <= 0.0 || k.is_nan() {
+            return total_slots;
         }
-        return total_slots;
-    };
-    if split_factor <= 0.0 || split_factor.is_nan() {
-        return total_slots;
     }
 
-    // For each parent depth `d < max_depth`, bound the number of chunks whose centers pass the
-    // distance test `||center - origin|| <= split_factor * L_d * sqrt(J)`. For `||origin|| >= 1`,
-    // the worst case is on the unit sphere (`||origin|| == 1`). By Archimedes' hat-box theorem,
-    // all points of subdivided depth-`d` chunks pack inside a spherical cap of chord radius
-    // `r_bound = min(2, split_factor * L_d * Chunk::MAX_WIDTH_FACTOR + c_max(d))` and exact area
-    // `PI * r_bound^2`.
+    // For each parent depth `d < max_depth`, every subdivided parent keeps all 4 of its children
+    // resident (including out-of-bounds siblings under a bounded view, to prevent ancestor
+    // collapse when the view moves). Thus at most `4 * parents` slots are used at depth `d + 1`,
+    // where `parents` is bounded by `cap_slots(d)` and, when `split_factor` is `Some`, by the
+    // Archimedes hat-box distance bound `PI * r_bound^2 / (MIN_AREA_FACTOR * L_d^2)`.
     for d in 0..max_depth {
         let parent_cap = 6usize.checked_shl(2 * u32::from(d)).unwrap_or(usize::MAX);
-        let edge_length = 2.0_f64.powi(1 - i32::from(d));
-        let r_center = split_factor * edge_length * Chunk::MAX_WIDTH_FACTOR;
-        let c_max = 2.0 * (0.5 * max_chunk_radius(d)).sin();
-        let r_bound = (r_center + c_max).min(2.0);
-        let cap_area = std::f64::consts::PI * r_bound * r_bound;
-        let min_chunk_area = MIN_AREA_FACTOR * edge_length * edge_length;
-        let count = (cap_area / min_chunk_area).floor();
-        let dist_parents = if count >= parent_cap as f64 {
-            parent_cap
-        } else {
-            count as usize
+        let cap_parents = cap_slots(d, parent_cap);
+        let parents = match split_factor {
+            None => cap_parents,
+            Some(split_factor) => {
+                let edge_length = 2.0_f64.powi(1 - i32::from(d));
+                let r_center = split_factor * edge_length * Chunk::MAX_WIDTH_FACTOR;
+                let c_max = 2.0 * (0.5 * max_chunk_radius(d)).sin();
+                let r_bound = (r_center + c_max).min(2.0);
+                let cap_area = std::f64::consts::PI * r_bound * r_bound;
+                let min_chunk_area = MIN_AREA_FACTOR * edge_length * edge_length;
+                let count = (cap_area / min_chunk_area).floor();
+                let dist_parents = if count >= parent_cap as f64 {
+                    parent_cap
+                } else {
+                    count as usize
+                };
+                dist_parents.min(cap_parents)
+            }
         };
-        let child_depth = d + 1;
-        let child_cap = 6usize
-            .checked_shl(2 * u32::from(child_depth))
-            .unwrap_or(usize::MAX);
-        let level_slots = dist_parents
-            .saturating_mul(4)
-            .min(cap_slots(child_depth, child_cap));
-        total_slots = total_slots.saturating_add(level_slots);
+        total_slots = total_slots.saturating_add(parents.saturating_mul(4));
     }
     total_slots
 }
@@ -545,17 +538,20 @@ impl Manager {
         let depth_state = bounds.depth_state(chunk.chunk.depth + 1);
         let mut child_slots = [None; 4];
         let mut visible_mask = 0u8;
-        let mut all_visible_ready = chunk.renderable;
+        let mut all_children_ready = chunk.renderable;
 
+        // Under a bounded view, require all 4 children of a subdividing parent to be resident and
+        // ready — even out-of-bounds siblings — while only recursing into / rendering visible ones.
+        // If out-of-bounds siblings were skipped here, a moving cap that first overlaps an unloaded
+        // sibling would flip readiness to false and collapse the coarse parent (wiping out its
+        // already-loaded fine subtree inside the visible region and causing depth-delta > 1 snaps)
+        // until that sibling finishes streaming.
         for (i, (&child, dst)) in children.iter().zip(child_slots.iter_mut()).enumerate() {
             let slot = self.index.get(&child).copied();
-            if !B::IS_UNBOUNDED && !bounds.intersects(self, &child, slot, depth_state) {
-                continue;
-            }
-            if !B::IS_UNBOUNDED {
+            if !B::IS_UNBOUNDED && bounds.intersects(self, &child, slot, depth_state) {
                 visible_mask |= 1 << i;
             }
-            all_visible_ready &= slot.is_some_and(|x| self.chunks[x as usize].ready);
+            all_children_ready &= slot.is_some_and(|x| self.chunks[x as usize].ready);
             *dst = slot;
         }
         if !B::IS_UNBOUNDED && visible_mask == 0 {
@@ -564,7 +560,7 @@ impl Manager {
 
         if chunk.renderable {
             let slot_idx = chunk.slot.unwrap();
-            if !all_visible_ready {
+            if !all_children_ready {
                 self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
                 view.render
                     .push((chunk.chunk, Neighborhood::default(), slot_idx));
@@ -576,6 +572,13 @@ impl Manager {
 
         for (i, (&child, &slot)) in children.iter().zip(child_slots.iter()).enumerate() {
             if !B::IS_UNBOUNDED && visible_mask & (1 << i) == 0 {
+                // Keep out-of-bounds siblings of a subdivided parent resident/requested at depth
+                // `d + 1` without recursing further or rendering them.
+                if let Some(idx) = slot {
+                    self.chunks[idx as usize].in_frame = self.frame;
+                } else {
+                    self.record_miss(child, ctx.dedup, transfers);
+                }
                 continue;
             }
             self.walk_chunk::<B, CHECK_DISTANCE>(
@@ -586,7 +589,7 @@ impl Manager {
                 transfers,
                 ChunkState {
                     chunk: child,
-                    renderable: all_visible_ready,
+                    renderable: all_children_ready,
                     slot,
                 },
             );
@@ -1984,6 +1987,89 @@ mod test {
             let t = (-a.dot(&ab) / ab.norm_squared()).clamp(0.0, 1.0);
             let closest_dist = (a + ab * t).norm();
             assert_abs_diff_eq!(closest_dist, 1.0, epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn moving_bounded_view_does_not_collapse_subtrees() {
+        let max_depth = 8;
+        let split_factor = MIN_UNIT_DELTA_SPLIT_FACTOR;
+        let half_angle = 0.08;
+        let slots = slots_needed(max_depth, Some(split_factor), Some(half_angle)) * 2;
+        let mut mgr = Manager::new(
+            slots,
+            Config {
+                max_neighbor_delta: 4,
+            },
+        );
+        let mut view = View::new();
+        let mut pending = Vec::new();
+
+        let make_params = |x: f64| {
+            let dir = na::Unit::new_normalize(na::Vector3::new(x, 0.02, 1.0));
+            ViewParams {
+                max_depth,
+                lod: Some(Lod {
+                    origin: na::Point3::from(dir.into_inner()),
+                    split_factor,
+                }),
+                bounds: Some(SphericalCap {
+                    direction: dir,
+                    half_angle,
+                }),
+            }
+        };
+
+        // Fully converge at the starting position (strictly inside the +x quadrant of +Z).
+        let start_x = 0.12;
+        let initial = make_params(start_x);
+        loop {
+            update_single(&mut mgr, &mut view, initial, &mut pending);
+            if pending.is_empty() {
+                break;
+            }
+            for chunk in pending.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert!(view
+            .renderable()
+            .iter()
+            .any(|&(c, _, _)| c.depth == max_depth));
+
+        let mut prev_rendered: Vec<Chunk> = view.renderable().iter().map(|&(c, _, _)| c).collect();
+
+        // Sweep smoothly across x = 0 (crossing depth-1, depth-2, ... sibling boundaries) with
+        // 1-frame transfer latency: transfers requested on frame t - 1 become ready on frame t.
+        const STEPS: usize = 40;
+        for step in 1..=STEPS {
+            for chunk in pending.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+            let t = step as f64 / STEPS as f64;
+            let x = start_x * (1.0 - 2.0 * t);
+            let params = make_params(x);
+            let origin = params.lod.unwrap().origin;
+            update_single(&mut mgr, &mut view, params, &mut pending);
+            assert_neighborhood_invariant(&mgr, &view, false);
+
+            let rendered: HashSet<Chunk> = view.renderable().iter().map(|&(c, _, _)| c).collect();
+            for &prev in &prev_rendered {
+                // If an ancestor of a previously rendered chunk is rendered on this frame, it may
+                // only be because the ancestor genuinely moved outside the split distance — never
+                // because it collapsed while still wanting to subdivide.
+                for anc in prev.path().skip(1) {
+                    if rendered.contains(&anc) {
+                        assert!(
+                            !needs_subdivision(&anc, &origin, split_factor),
+                            "step {step} (x={x:.4}): ancestor {anc:?} collapsed over previously rendered descendant {prev:?} while still wanting to subdivide"
+                        );
+                    }
+                }
+            }
+            prev_rendered = view.renderable().iter().map(|&(c, _, _)| c).collect();
         }
     }
 }
