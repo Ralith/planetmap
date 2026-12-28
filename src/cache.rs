@@ -447,7 +447,14 @@ impl Manager {
         }
 
         // Compute the neighborhood of each rendered chunk in this view.
+        const CORNER_EDGES: [(Edge, Edge); 4] = [
+            (Edge::Nx, Edge::Ny),
+            (Edge::Px, Edge::Ny),
+            (Edge::Nx, Edge::Py),
+            (Edge::Px, Edge::Py),
+        ];
         for &mut (chunk, ref mut neighborhood, _) in &mut view.render {
+            let mut edge_lod = [CornerLod::Same; 4];
             for (edge, neighbor) in Edge::iter().zip(chunk.neighbors().iter()) {
                 for x in neighbor.path() {
                     let slot = match self.index.get(&x) {
@@ -456,12 +463,61 @@ impl Manager {
                     };
                     let state = &self.chunks[slot as usize];
                     if state.rendered_in_walk == walk_id {
-                        neighborhood[edge] =
-                            (chunk.depth - x.depth).min(self.config.max_neighbor_delta);
+                        let delta = chunk.depth - x.depth;
+                        if delta > 0 {
+                            neighborhood[edge] = delta.min(self.config.max_neighbor_delta);
+                            edge_lod[edge as usize] = CornerLod::Coarser;
+                        }
                         break;
                     } else if state.rendered_in_walk == walk_id + 1 {
+                        if x.depth == chunk.depth {
+                            edge_lod[edge as usize] = CornerLod::Finer;
+                        }
                         break;
                     }
+                }
+            }
+
+            let mut corners = [CornerLod::Same; 4];
+            let mut any_non_coarser = false;
+            for (i, &(e0, e1)) in CORNER_EDGES.iter().enumerate() {
+                let lod = edge_lod[e0 as usize].merge(edge_lod[e1 as usize]);
+                corners[i] = lod;
+                any_non_coarser |= lod != CornerLod::Coarser;
+            }
+
+            if any_non_coarser {
+                for (i, diag) in chunk.diagonal_neighbors().into_iter().enumerate() {
+                    if corners[i] == CornerLod::Coarser {
+                        continue;
+                    }
+                    let Some(diag) = diag else {
+                        continue;
+                    };
+                    for x in diag.path() {
+                        let slot = match self.index.get(&x) {
+                            None => continue,
+                            Some(&x) => x,
+                        };
+                        let state = &self.chunks[slot as usize];
+                        if state.rendered_in_walk == walk_id {
+                            if x.depth < chunk.depth {
+                                corners[i] = CornerLod::Coarser;
+                            }
+                            break;
+                        } else if state.rendered_in_walk == walk_id + 1 {
+                            if x.depth == chunk.depth {
+                                corners[i] = corners[i].merge(CornerLod::Finer);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (i, &lod) in corners.iter().enumerate() {
+                if lod != CornerLod::Same {
+                    neighborhood.corners.set(i, lod);
                 }
             }
         }
@@ -558,16 +614,13 @@ impl Manager {
             return;
         }
 
-        if chunk.renderable {
+        let before_render_len = view.render.len();
+        if chunk.renderable && !all_children_ready {
             let slot_idx = chunk.slot.unwrap();
-            if !all_children_ready {
-                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
-                view.render
-                    .push((chunk.chunk, Neighborhood::default(), slot_idx));
-                *needs_neighborhood = true;
-            } else {
-                self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id + 1;
-            }
+            self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id;
+            view.render
+                .push((chunk.chunk, Neighborhood::default(), slot_idx));
+            *needs_neighborhood = true;
         }
 
         for (i, (&child, &slot)) in children.iter().zip(child_slots.iter()).enumerate() {
@@ -593,6 +646,16 @@ impl Manager {
                     slot,
                 },
             );
+        }
+
+        // Only mark this node as subdivided in this walk if at least one descendant actually
+        // rendered; under a bounded view, all children's subtrees may be culled at deeper levels.
+        if chunk.renderable
+            && all_children_ready
+            && (B::IS_UNBOUNDED || view.render.len() > before_render_len)
+        {
+            let slot_idx = chunk.slot.unwrap();
+            self.chunks[slot_idx as usize].rendered_in_walk = ctx.walk_id + 1;
         }
     }
 }
@@ -827,8 +890,100 @@ impl ExactSizeIterator for Evicted<'_> {
 
 impl std::iter::FusedIterator for Evicted<'_> {}
 
+/// Relative LoD of neighboring chunks touching a corner of a rendered chunk in the same [`View`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
+#[repr(u8)]
+pub enum CornerLod {
+    /// All rendered/subdivided neighbors touching this corner are at the same depth (or culled /
+    /// absent from this view).
+    #[default]
+    Same = 0,
+    /// At least one edge or diagonal neighbor touching this corner is rendered at a coarser depth
+    /// (`neighbor.depth < chunk.depth`). Takes priority over [`Finer`](Self::Finer) if both occur.
+    Coarser = 1,
+    /// No touching neighbor is coarser, and at least one edge or diagonal neighbor touching this
+    /// corner is subdivided finer (`neighbor.depth > chunk.depth`) in this view.
+    Finer = 2,
+}
+
+impl CornerLod {
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Coarser, _) | (_, Self::Coarser) => Self::Coarser,
+            (Self::Finer, _) | (_, Self::Finer) => Self::Finer,
+            (Self::Same, Self::Same) => Self::Same,
+        }
+    }
+}
+
+/// Packed per-corner [`CornerLod`] values for a chunk in row-major `[c00, c10, c01, c11]` order
+/// (matching [`Chunk::samples`]`(2)` and [`Chunk::diagonal_neighbors`], i.e.
+/// `[(Nx, Ny), (Px, Ny), (Nx, Py), (Px, Py)]`).
+#[derive(Copy, Clone, Eq, PartialEq, Default)]
+pub struct CornerLods(u8);
+
+impl CornerLods {
+    /// Relative LoD of the neighbors touching corner `index` (`0..4`).
+    #[inline]
+    pub fn get(self, index: usize) -> CornerLod {
+        assert!(index < 4, "corner index out of bounds: {index}");
+        match (self.0 >> (index * 2)) & 0b11 {
+            1 => CornerLod::Coarser,
+            2 => CornerLod::Finer,
+            _ => CornerLod::Same,
+        }
+    }
+
+    /// Unpack all 4 corners in row-major `[c00, c10, c01, c11]` order.
+    #[inline]
+    pub fn to_array(self) -> [CornerLod; 4] {
+        std::array::from_fn(|i| self.get(i))
+    }
+
+    /// Set the relative LoD for corner `index` (`0..4`).
+    #[inline]
+    pub fn set(&mut self, index: usize, lod: CornerLod) {
+        assert!(index < 4, "corner index out of bounds: {index}");
+        let shift = index * 2;
+        self.0 = (self.0 & !(0b11 << shift)) | ((lod as u8) << shift);
+    }
+}
+
+impl From<[CornerLod; 4]> for CornerLods {
+    #[inline]
+    fn from(corners: [CornerLod; 4]) -> Self {
+        let mut packed = Self::default();
+        for (i, lod) in corners.into_iter().enumerate() {
+            packed.set(i, lod);
+        }
+        packed
+    }
+}
+
+impl Index<usize> for CornerLods {
+    type Output = CornerLod;
+
+    #[inline]
+    fn index(&self, index: usize) -> &CornerLod {
+        assert!(index < 4, "corner index out of bounds: {index}");
+        match (self.0 >> (index * 2)) & 0b11 {
+            1 => &CornerLod::Coarser,
+            2 => &CornerLod::Finer,
+            _ => &CornerLod::Same,
+        }
+    }
+}
+
+impl std::fmt::Debug for CornerLods {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.to_array()).finish()
+    }
+}
+
 /// For each edge of a particular chunk, this represents the number of LoD levels higher that chunk
-/// is than its neighbor on that edge.
+/// is than its neighbor on that edge, along with per-corner neighbor LoD classification for
+/// geomorphing.
 ///
 /// Smoothly interpolating across chunk boundaries requires careful attention to these values. In
 /// particular, any visualization of chunk data should take care to be continuous at the edge with
@@ -836,8 +991,10 @@ impl std::iter::FusedIterator for Evicted<'_> {}
 /// terrain using heightmapped tiles should weld together a subset of the vertices on an edge shared
 /// with a lower-detail chunk.
 ///
-/// Note that increases in LoD are not represented here; it is always the responsibility of the
-/// higher-detail chunk to account for neighboring lower-detail chunks.
+/// Edge fields (`nx`, `ny`, `px`, `py`) only represent decreases in LoD (coarser neighbors); it is
+/// always the responsibility of the higher-detail chunk to account for neighboring lower-detail
+/// chunks. [`corners`](Self::corners) reports [`CornerLod::Coarser`], [`CornerLod::Finer`], or
+/// [`CornerLod::Same`] across both edge and diagonal neighbors touching each corner in this view.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub struct Neighborhood {
     /// Decrease in LoD in the local -X direction
@@ -848,6 +1005,8 @@ pub struct Neighborhood {
     pub px: u8,
     /// Decrease in LoD in the local +Y direction
     pub py: u8,
+    /// Relative LoD of neighbors touching each corner in row-major `[c00, c10, c01, c11]` order
+    pub corners: CornerLods,
 }
 
 impl Index<Edge> for Neighborhood {
@@ -1346,15 +1505,7 @@ mod test {
                 depth: 1,
             })
             .unwrap();
-        assert_ne!(
-            neighborhood,
-            Neighborhood {
-                nx: 0,
-                ny: 0,
-                px: 0,
-                py: 0
-            }
-        );
+        assert_ne!(neighborhood, Neighborhood::default());
     }
 
     #[test]
@@ -1396,6 +1547,63 @@ mod test {
         ));
     }
 
+    fn assert_corner_lod_invariant(view: &View) {
+        const CORNER_EDGES: [(Edge, Edge); 4] = [
+            (Edge::Nx, Edge::Ny),
+            (Edge::Px, Edge::Ny),
+            (Edge::Nx, Edge::Py),
+            (Edge::Px, Edge::Py),
+        ];
+
+        let rendered: HashSet<Chunk> = view.renderable().iter().map(|&(c, _, _)| c).collect();
+        let mut subdivided: HashSet<Chunk> = HashSet::new();
+        for &c in &rendered {
+            for anc in c.path().skip(1) {
+                subdivided.insert(anc);
+            }
+        }
+
+        let classify = |nb: Chunk| -> CornerLod {
+            if nb.path().skip(1).any(|anc| rendered.contains(&anc)) {
+                CornerLod::Coarser
+            } else if rendered.contains(&nb) {
+                CornerLod::Same
+            } else if subdivided.contains(&nb) {
+                CornerLod::Finer
+            } else {
+                CornerLod::Same
+            }
+        };
+
+        for &(chunk, n, _) in view.renderable() {
+            let edge_neighbors = chunk.neighbors();
+            let diag_neighbors = chunk.diagonal_neighbors();
+            let edge_lods: [CornerLod; 4] = std::array::from_fn(|e| classify(edge_neighbors[e]));
+            for (i, &(e0, e1)) in CORNER_EDGES.iter().enumerate() {
+                let mut expected = edge_lods[e0 as usize].merge(edge_lods[e1 as usize]);
+                if let Some(diag) = diag_neighbors[i] {
+                    expected = expected.merge(classify(diag));
+                }
+                assert_eq!(
+                    n.corners[i],
+                    expected,
+                    "chunk {chunk:?} corner {i}: got {:?}, expected {expected:?} (edge_lods={edge_lods:?}, diag={:?})",
+                    n.corners[i],
+                    diag_neighbors[i],
+                );
+            }
+            assert_eq!(
+                n.corners.to_array(),
+                [
+                    n.corners.get(0),
+                    n.corners.get(1),
+                    n.corners.get(2),
+                    n.corners.get(3),
+                ]
+            );
+        }
+    }
+
     fn assert_neighborhood_invariant(mgr: &Manager, view: &View, all_roots_loaded: bool) {
         use std::collections::HashMap;
         let rendered: HashMap<Chunk, Neighborhood> = view
@@ -1430,6 +1638,7 @@ mod test {
                 );
             }
         }
+        assert_corner_lod_invariant(view);
     }
 
     #[test]
@@ -2071,5 +2280,182 @@ mod test {
             }
             prev_rendered = view.renderable().iter().map(|&(c, _, _)| c).collect();
         }
+    }
+
+    #[test]
+    fn corner_lod_perspective() {
+        // Unbounded perspective LoD: verify all three CornerLod states occur (including
+        // diagonal-only Coarser and Finer) and match the exact rendered-tree oracle.
+        let max_depth = 8;
+        let slots = slots_needed(max_depth, Some(MIN_UNIT_DELTA_SPLIT_FACTOR), None);
+        let mut mgr = Manager::new(
+            slots,
+            Config {
+                max_neighbor_delta: 4,
+            },
+        );
+        let mut view = View::new();
+        let mut transfers = Vec::new();
+        let params = perspective(
+            na::Point3::from(na::Vector3::new(0.2873, 1.0, 1.0).normalize()),
+            max_depth,
+        );
+        loop {
+            update_single(&mut mgr, &mut view, params, &mut transfers);
+            assert_neighborhood_invariant(&mgr, &view, false);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert_neighborhood_invariant(&mgr, &view, true);
+
+        let rendered: HashSet<Chunk> = view.renderable().iter().map(|&(c, _, _)| c).collect();
+        let mut saw_same = false;
+        let mut saw_coarser = false;
+        let mut saw_finer = false;
+        let mut saw_diag_only_finer = false;
+        let mut saw_diag_only_coarser = false;
+        const CORNER_EDGES: [(Edge, Edge); 4] = [
+            (Edge::Nx, Edge::Ny),
+            (Edge::Px, Edge::Ny),
+            (Edge::Nx, Edge::Py),
+            (Edge::Px, Edge::Py),
+        ];
+        for &(chunk, n, _) in view.renderable() {
+            for (i, &(e0, e1)) in CORNER_EDGES.iter().enumerate() {
+                match n.corners[i] {
+                    CornerLod::Same => saw_same = true,
+                    CornerLod::Coarser => {
+                        saw_coarser = true;
+                        if n[e0] == 0 && n[e1] == 0 {
+                            saw_diag_only_coarser = true;
+                        }
+                    }
+                    CornerLod::Finer => {
+                        saw_finer = true;
+                        if n[e0] == 0 && n[e1] == 0 {
+                            let edges = chunk.neighbors();
+                            if rendered.contains(&edges[e0]) && rendered.contains(&edges[e1]) {
+                                saw_diag_only_finer = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_same && saw_coarser && saw_finer);
+        assert!(
+            saw_diag_only_coarser,
+            "expected at least one diagonal-only Coarser corner"
+        );
+        assert!(
+            saw_diag_only_finer,
+            "expected at least one diagonal-only Finer corner"
+        );
+    }
+
+    #[test]
+    fn corner_lod_bounded_cap() {
+        // Bounded SphericalCap view where out-of-bounds siblings remain resident (and were
+        // even subdivided by a wider view in the same cache): culled neighbors must report Same,
+        // never Finer or Coarser.
+        let dir = na::Unit::new_normalize(na::Vector3::new(0.2873, 1.0, 1.0));
+        let wide_params = perspective(na::Point3::from(dir.into_inner()), 8);
+        let narrow_cap = ViewParams {
+            max_depth: 5,
+            lod: None,
+            bounds: Some(SphericalCap {
+                direction: dir,
+                half_angle: 0.05,
+            }),
+        };
+        let slots = slots_needed(8, Some(MIN_UNIT_DELTA_SPLIT_FACTOR), None)
+            + slots_needed(5, None, Some(0.05));
+        let mut mgr = Manager::new(
+            slots,
+            Config {
+                max_neighbor_delta: 4,
+            },
+        );
+        let mut wide_view = View::new();
+        let mut narrow_view = View::new();
+        let mut transfers = Vec::new();
+        loop {
+            {
+                let mut update = mgr.update(&mut transfers);
+                update.view(&mut wide_view, wide_params);
+                update.view(&mut narrow_view, narrow_cap);
+            }
+            assert_neighborhood_invariant(&mgr, &wide_view, false);
+            assert_neighborhood_invariant(&mgr, &narrow_view, false);
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert_neighborhood_invariant(&mgr, &wide_view, true);
+        assert_neighborhood_invariant(&mgr, &narrow_view, false);
+        assert!(!narrow_view.renderable().is_empty());
+        for &(_, n, _) in narrow_view.renderable() {
+            assert_eq!(n.corners.to_array(), [CornerLod::Same; 4]);
+        }
+    }
+
+    #[test]
+    fn corner_lod_multi_view_isolation() {
+        // Two perspective views with different max_depth sharing one Manager: the coarser view's
+        // corners must not see Finer from the finer view's subdivisions.
+        let dir = na::Unit::new_normalize(na::Vector3::new(0.2873, 1.0, 1.0));
+        let fine_params = perspective(na::Point3::from(dir.into_inner()), 8);
+        let coarse_params = perspective(na::Point3::from(dir.into_inner()), 3);
+        let slots = slots_needed(8, Some(MIN_UNIT_DELTA_SPLIT_FACTOR), None)
+            + slots_needed(3, Some(MIN_UNIT_DELTA_SPLIT_FACTOR), None);
+        let mut mgr = Manager::new(
+            slots,
+            Config {
+                max_neighbor_delta: 4,
+            },
+        );
+        let mut fine_view = View::new();
+        let mut coarse_view = View::new();
+        let mut transfers = Vec::new();
+        loop {
+            {
+                let mut update = mgr.update(&mut transfers);
+                update.view(&mut fine_view, fine_params);
+                update.view(&mut coarse_view, coarse_params);
+            }
+            if transfers.is_empty() {
+                break;
+            }
+            for chunk in transfers.drain(..) {
+                let slot = mgr.allocate(chunk).unwrap();
+                mgr.release(slot);
+            }
+        }
+        assert_neighborhood_invariant(&mgr, &fine_view, true);
+        assert_neighborhood_invariant(&mgr, &coarse_view, true);
+        let mut saw_coarse_max = false;
+        for &(c, n, _) in coarse_view.renderable() {
+            if c.depth == 3 {
+                saw_coarse_max = true;
+                assert!(
+                    n.corners
+                        .to_array()
+                        .iter()
+                        .all(|&lod| lod != CornerLod::Finer),
+                    "depth-3 chunk {c:?} in coarse_view leaked Finer from finer view: {:?}",
+                    n.corners
+                );
+            }
+        }
+        assert!(saw_coarse_max);
     }
 }
