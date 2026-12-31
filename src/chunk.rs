@@ -148,19 +148,12 @@ impl Chunk {
     /// Its square root (the side length of an equal-area square on the unit sphere) always lies
     /// within `[edge_length * Self::MIN_WIDTH_FACTOR, edge_length * Self::MAX_WIDTH_FACTOR]`.
     pub fn spherical_area(&self) -> f64 {
-        self.center_and_area().1
+        self.coords.spherical_area(self.resolution())
     }
 
     /// Unit-sphere center and local spherical area (`edge_length^2 * J`) of this chunk.
     pub(crate) fn center_and_area(&self) -> (na::Vector3<f64>, f64) {
-        let edge_length = self.edge_length::<f64>();
-        let u = (f64::from(self.coords.x) + 0.5) * edge_length - 1.0;
-        let v = (f64::from(self.coords.y) + 0.5) * edge_length - 1.0;
-        let (dir, jacobian) = crate::cubemap::direction_and_jacobian(u, v);
-        (
-            self.coords.face.basis() * dir,
-            edge_length * edge_length * jacobian,
-        )
+        self.coords.center_and_area(self.resolution())
     }
 
     /// Location of the center of this chunk on the surface of the sphere

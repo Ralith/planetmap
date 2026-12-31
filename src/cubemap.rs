@@ -669,6 +669,32 @@ impl Coords {
         na::convert::<_, N>(2.0) / na::convert::<_, N>(resolution as f64)
     }
 
+    /// Approximate surface area of this cell on the unit sphere (in steradians), evaluated via
+    /// the local area Jacobian at the cell's center
+    ///
+    /// Its square root (the side length of an equal-area square on the unit sphere) always lies
+    /// within `[edge_length * Chunk::MIN_WIDTH_FACTOR, edge_length * Chunk::MAX_WIDTH_FACTOR]`
+    /// (see [`crate::Chunk`]).
+    pub fn spherical_area(&self, resolution: u32) -> f64 {
+        let edge_length = Self::edge_length::<f64>(resolution);
+        let u = (f64::from(self.x) + 0.5) * edge_length - 1.0;
+        let v = (f64::from(self.y) + 0.5) * edge_length - 1.0;
+        let (_, jacobian) = direction_and_jacobian(u, v);
+        edge_length * edge_length * jacobian
+    }
+
+    /// Unit-sphere center and local spherical area (`edge_length^2 * J`) of this cell.
+    pub(crate) fn center_and_area(&self, resolution: u32) -> (na::Vector3<f64>, f64) {
+        let edge_length = Self::edge_length::<f64>(resolution);
+        let u = (f64::from(self.x) + 0.5) * edge_length - 1.0;
+        let v = (f64::from(self.y) + 0.5) * edge_length - 1.0;
+        let (dir, jacobian) = direction_and_jacobian(u, v);
+        (
+            self.face.basis() * dir,
+            edge_length * edge_length * jacobian,
+        )
+    }
+
     /// Returns a grid of resolution^2 directions contained by these coords, in scan-line order
     ///
     /// - `face_resolution` represents the number of coordinates along an edge of the cubemap
@@ -733,7 +759,8 @@ pub(crate) fn direction_and_jacobian(u: f64, v: f64) -> (na::Vector3<f64>, f64) 
 /// Ratio of surface area on the unit sphere to cube-face area at an arbitrary unit direction
 /// `dir` (i.e. how much projecting a small cube-face patch onto the unit sphere scales its area).
 ///
-/// Equals `chunk.spherical_area() / chunk.edge_length()^2` at a chunk's center. Because the
+/// Equals `coords.spherical_area(resolution) / Coords::edge_length(resolution)^2` at a cell's
+/// center (and equivalently `chunk.spherical_area() / chunk.edge_length()^2`). Because the
 /// cubemap projection is symmetric across faces, this function is continuous across cubemap face
 /// edges and cube corners, and its square root always lies in `[Chunk::MIN_WIDTH_FACTOR,
 /// Chunk::MAX_WIDTH_FACTOR]` (see [`crate::Chunk`]).
@@ -1273,6 +1300,75 @@ mod test {
             Coords::from_vector(4096, &dir),
             Coords::neighborhood(4096, dir, 0.0).next().unwrap()
         );
+    }
+
+    #[test]
+    fn coords_spherical_area_matches_chunk() {
+        use crate::Chunk;
+
+        for depth in 0..=4 {
+            let res = 1u32 << depth;
+            for face in Face::iter() {
+                for y in 0..res {
+                    for x in 0..res {
+                        let coords = Coords { x, y, face };
+                        let chunk = Chunk { coords, depth };
+                        assert_eq!(coords.spherical_area(res), chunk.spherical_area());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coords_spherical_area_matches_area_factor() {
+        use crate::Chunk;
+
+        for &res in &[1u32, 3, 5, 17, 64] {
+            let edge_length = Coords::edge_length::<f64>(res);
+            for y in 0..res {
+                for x in 0..res {
+                    let coords = Coords {
+                        x,
+                        y,
+                        face: Face::Pz,
+                    };
+                    let area = coords.spherical_area(res);
+                    let width = area.sqrt();
+                    assert!(width >= edge_length * Chunk::MIN_WIDTH_FACTOR);
+                    assert!(width <= edge_length * Chunk::MAX_WIDTH_FACTOR);
+
+                    let center = coords.direction::<f64>(res, &na::Point2::new(0.5, 0.5));
+                    assert_relative_eq!(
+                        area,
+                        area_factor(&center) * edge_length * edge_length,
+                        max_relative = 1e-11
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coords_spherical_area_sums_to_sphere() {
+        for &res in &[17u32, 64] {
+            let mut face_area = 0.0;
+            for y in 0..res {
+                for x in 0..res {
+                    let coords = Coords {
+                        x,
+                        y,
+                        face: Face::Pz,
+                    };
+                    face_area += coords.spherical_area(res);
+                }
+            }
+            assert_relative_eq!(
+                6.0 * face_area,
+                4.0 * std::f64::consts::PI,
+                max_relative = 1e-3
+            );
+        }
     }
 
     #[test]
